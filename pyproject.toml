@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fdtui"
+version = "0.1.0"
+description = "Midnight Commander style TUI: browse with lftp, transfer with FDT"
+readme = "readme"
+requires-python = ">=3.11"
+dependencies = ["textual>=8"]
+
+[project.optional-dependencies]
+dev = ["pytest", "pytest-asyncio"]
+
+[project.scripts]
+fdtui = "fdtui.app:main"
+
+[tool.setuptools.packages.find]
+include = ["fdtui*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

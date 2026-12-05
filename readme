@@ -1,4 +1,6 @@
-![Project Logo](./images/6fZB8q9j.jpeg)
+<p align="center">
+  <img src="./images/6fZB8q9j.jpeg" alt="Project Logo" width="300" />
+</p>
 
 fdtui is a terminal based file transfer wrapper for the high performance protocol FDT.
 

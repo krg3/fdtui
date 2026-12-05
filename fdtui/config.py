@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shlex
 import shutil
 import tomllib
 from dataclasses import dataclass, field
@@ -17,6 +18,9 @@ CONFIG_FILE = CONFIG_DIR / "fdtui.conf"
 HISTORY_LOG = CONFIG_DIR / "history.log"
 BOOKMARKS_FILE = CONFIG_DIR / "bookmarks"
 DEFAULT_JAR = CONFIG_DIR / "fdt.jar"
+# Installed by the Debian package; used when DEFAULT_JAR doesn't exist.
+SYSTEM_JAR = Path("/usr/share/fdtui/fdt.jar")
+DEFAULT_EDITORS = ("nano", "vim", "vi")
 FDT_JAR_URL = "https://github.com/fast-data-transfer/fdt/releases/download/0.27.0/fdt.jar"
 
 EXAMPLE_CONFIG = f"""\
@@ -27,6 +31,8 @@ EXAMPLE_CONFIG = f"""\
 # S (Settings) in fdtui changes this.
 theme = "{DEFAULT_THEME}"
 show_hidden = false
+# Editor for F2, e.g. "nano", "vim" or "emacs -nw". Empty: nano, else vim, else vi.
+editor = ""
 
 [history]
 # Keep a log of finished transfers in history.log (shown in the Activity pane, A).
@@ -46,7 +52,7 @@ verify = false
 
 [fdt]
 # Local Java and FDT jar used for the FDT client. If the jar is missing,
-# fdtui downloads it from:
+# fdtui uses {SYSTEM_JAR} (from the Debian package), or else downloads it from:
 #   {FDT_JAR_URL}
 java = "java"
 jar = "{DEFAULT_JAR}"
@@ -89,7 +95,11 @@ class FdtConfig:
 
     @property
     def jar_path(self) -> Path:
-        return Path(self.jar).expanduser()
+        """The configured jar; for the default location, the packaged one if that is all there is."""
+        path = Path(self.jar).expanduser()
+        if path == DEFAULT_JAR and not path.is_file() and SYSTEM_JAR.is_file():
+            return SYSTEM_JAR
+        return path
 
 
 @dataclass
@@ -98,6 +108,7 @@ class Config:
     ssh_options: list[str] = field(default_factory=list)
     show_hidden: bool = False
     theme: str = DEFAULT_THEME
+    editor: str = ""  # F2 editor command; empty = first of DEFAULT_EDITORS found
     verify: bool = False
     history: bool = True
     remember_servers: bool = True
@@ -109,9 +120,22 @@ class Config:
     def check_lftp(self) -> str | None:
         return None if shutil.which(self.lftp) else f"'{self.lftp}' was not found on PATH"
 
+    def editor_command(self) -> list[str] | None:
+        """The F2 editor as argv: the configured one, else nano, vim or vi, whichever is installed first."""
+        if self.editor:
+            try:
+                return shlex.split(self.editor) or None
+            except ValueError:
+                return None
+        for name in DEFAULT_EDITORS:
+            if shutil.which(name):
+                return [name]
+        return None
+
     def check_fdt(self) -> str | None:
         if not shutil.which(self.fdt.java):
-            return f"Java ('{self.fdt.java}') was not found on PATH"
+            return (f"Java ('{self.fdt.java}') was not found on PATH; fdtui offers to install it "
+                    "when you connect with fdt://")
         if not self.fdt.jar_path.is_file():
             return f"FDT jar not found at {self.fdt.jar_path}"
         return None
@@ -155,6 +179,7 @@ def load_config(path: Path | None = None) -> Config:
         ssh_options=[str(a) for a in _pick(data.get("ssh", {}), "options", [], list)],
         show_hidden=_pick(ui, "show_hidden", False, bool),
         theme=theme,
+        editor=_pick(ui, "editor", "", str).strip(),
         verify=_pick(data.get("transfer", {}), "verify", False, bool),
         history=_pick(data.get("history", {}), "enabled", True, bool),
         remember_servers=_pick(data.get("servers", {}), "remember", True, bool),

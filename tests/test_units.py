@@ -180,7 +180,7 @@ from datetime import datetime  # noqa: E402
 from fdtui.activity import Activity, ActivityLog  # noqa: E402
 from fdtui.config import remember_server, set_conf_value  # noqa: E402
 from fdtui.remote_setup import remote_jar_path  # noqa: E402
-from fdtui.transfer import TransferQueue  # noqa: E402
+from fdtui.transfer import State, TransferQueue  # noqa: E402
 
 
 def _act(**kw):
@@ -234,15 +234,220 @@ def test_remember_server(tmp_path):
     assert load_config(conf).servers == ["fdt://a@x", "sftp://b@y"]
 
 
-def test_queue_priority():
+async def test_queue_priority_order():
     q = TransferQueue(lambda: None, lambda l, m: None)
-    jobs = [q.add("up", f"/s/{n}", "/d", n, False, 1, conn=None) for n in "abc"]  # type: ignore[arg-type]
-    assert q.move(jobs[2], -1) and [j.name for j in q.jobs] == ["a", "c", "b"]
-    assert not q.move(jobs[0], -1)
-    assert q.move(jobs[0], 5) and [j.name for j in q.jobs] == ["c", "b", "a"]
+    jobs = [q.add("up", f"/s/{n}", "/d", n, False, 1, conn=None) for n in "abcd"]  # type: ignore[arg-type]
+    assert [j.priority for j in jobs] == [3, 3, 3, 3]
+    q.set_priority(jobs[2], 4)
+    q.set_priority(jobs[3], 1)
+    assert [j.name for j in q.jobs] == ["c", "a", "b", "d"]
+    assert "queue started" in q.set_priority(jobs[1], 9)  # clamped to 5; the stopped queue starts
+    assert jobs[1].priority == 5
+    await q.stop()
+
+
+class _FakeConn:
+    closed = False
+
+    class info:
+        is_fdt = False
+        scheme = "sftp"
+
+
+async def test_queue_priority_5_preempts(monkeypatch):
+    import asyncio
+    import fdtui.transfer as t
+
+    runs: list[tuple[str, bool]] = []
+    gate: dict[str, asyncio.Event] = {}
+
+    async def fake_job(job, notify, log):
+        runs.append((job.name, job.resume))
+        gate.setdefault(job.name, asyncio.Event())
+        await gate[job.name].wait()
+
+    monkeypatch.setattr(t, "run_lftp_job", fake_job)
+    msgs: list[str] = []
+    q = TransferQueue(lambda: None, lambda level, m: msgs.append(m))
+    a, b, c = (q.add("up", f"/s/{n}", "/d", n, False, 1, conn=_FakeConn()) for n in "abc")  # type: ignore[arg-type]
+    assert q.start()
+    await asyncio.sleep(0.05)
+    assert q.current is a
+
+    note = q.set_priority(b, 4)  # 1-4 only reorder
+    await asyncio.sleep(0.05)
+    assert q.current is a and "pausing" not in note
+
+    note = q.set_priority(c, 5)
+    await asyncio.sleep(0.05)
+    assert "pausing #1" in note
+    assert q.current is c and a.state == State.QUEUED and a.resume
+    assert [j.name for j in q.jobs] == ["c", "b", "a"]  # running, then b (4), then a (3)
+
+    gate["c"].set()
+    await asyncio.sleep(0.05)
+    assert c.state == State.DONE and q.current is b
+    gate["b"].set()
+    await asyncio.sleep(0.05)
+    assert q.current is a
+    gate["a"].set()
+    await asyncio.sleep(0.05)
+    assert not q.running and all(j.state == State.DONE for j in (a, b, c))
+    assert runs == [("a", False), ("c", False), ("b", False), ("a", True)]
+
+
+async def test_queue_priority_5_does_not_preempt_urgent_or_stopped(monkeypatch):
+    import asyncio
+    import fdtui.transfer as t
+
+    gate = asyncio.Event()
+
+    async def fake_job(job, notify, log):
+        await gate.wait()
+
+    monkeypatch.setattr(t, "run_lftp_job", fake_job)
+    q = TransferQueue(lambda: None, lambda level, m: None)
+    a, b = (q.add("up", f"/s/{n}", "/d", n, False, 1, conn=_FakeConn()) for n in "ab")  # type: ignore[arg-type]
+    q.set_priority(a, 5)  # queue was stopped: starts it
+    await asyncio.sleep(0.05)
+    assert q.running and q.current is a
+    assert "runs next" in q.set_priority(b, 5)  # a is urgent too: b waits
+    await asyncio.sleep(0.05)
+    assert q.current is a and b.state == State.QUEUED
+    await q.stop()
+    assert a.state == State.STOPPED and a.resume and not q.running
 
 
 def test_remote_jar_path():
     assert remote_jar_path("/home/me", ".config/fdtui/fdt.jar") == "/home/me/.config/fdtui/fdt.jar"
     assert remote_jar_path("/home/me", "~/fdt.jar") == "/home/me/fdt.jar"
     assert remote_jar_path("/home/me", "/opt/fdt.jar") == "/opt/fdt.jar"
+
+
+# -- IEC sizes, editor, directory info, Java detection ---------------------------------
+
+
+def test_human_size_iec():
+    from fdtui.transfer import human_rate, human_size
+    assert human_size(0) == "0 B"
+    assert human_size(1023) == "1023 B"
+    assert human_size(1024) == "1.0 KiB"
+    assert human_size(1536) == "1.5 KiB"
+    assert human_size(99.96 * 1024) == "100 KiB"
+    assert human_size(1023.6 * 1024) == "1.0 MiB"
+    assert human_size(5 * 2**30) == "5.0 GiB"
+    assert human_size(3.2 * 2**40) == "3.2 TiB"
+    assert human_rate(12.34 * 2**20) == "12.3 MiB/s"
+    assert all(len(human_size(n)) <= 8 for n in [2**k - 1 for k in range(1, 60)])
+
+
+def test_editor_command(monkeypatch):
+    import fdtui.config as c
+    found = {"vim", "vi"}
+    monkeypatch.setattr(c.shutil, "which", lambda n: f"/usr/bin/{n}" if n in found else None)
+    assert Config().editor_command() == ["vim"]
+    found.add("nano")
+    assert Config().editor_command() == ["nano"]
+    assert Config(editor="emacs -nw").editor_command() == ["emacs", "-nw"]
+    found.clear()
+    assert Config().editor_command() is None
+
+
+def test_local_tree_info(tmp_path):
+    from fdtui.info import local_tree_info
+    d = tmp_path / "d"
+    (d / "sub" / "deeper").mkdir(parents=True)
+    (d / "a").write_bytes(b"x" * 1000)
+    (d / "sub" / "b").write_bytes(b"y" * 24)
+    (d / "sub" / "link").symlink_to(d / "a")
+    t = local_tree_info(str(d))
+    assert (t.files, t.dirs, t.links, t.size, t.errors) == (2, 2, 1, 1024, [])
+    assert t.disk and t.disk > 0
+
+
+def test_parse_remote_info():
+    from fdtui.info import parse_remote_info
+    t = parse_remote_info("FDTUI_DIRS 3\nFDTUI_LINKS 0\nFDTUI_FILES 12 4096\nFDTUI_DU 8\nFDTUI_DONE\n")
+    assert (t.files, t.dirs, t.size, t.disk, t.errors) == (12, 3, 4096, 8192, [])
+    assert parse_remote_info("FDTUI_ERR not a directory: /x\n").errors == ["not a directory: /x"]
+    assert parse_remote_info("").errors
+
+
+@pytest.mark.parametrize("text,major", [
+    ('java version "1.8.0_221"', 8), ('openjdk version "21.0.2" 2024-01-16', 21),
+    ('openjdk version "28-ea" 2027-03-23', 28), ("openjdk 17.0.9 2023-10-17", 17),
+    ("The operation couldn't be completed. Unable to locate a Java Runtime.", None),
+])
+def test_parse_java_major(text, major):
+    from fdtui.java_setup import parse_java_major
+    assert parse_java_major(text) == major
+
+
+def _probe(**kw):
+    from fdtui.java_setup import JavaProbe
+    return JavaProbe(**{"system": "Linux", "arch": "x86_64", "uid": 1000, "root_cmds": ["sudo"], **kw})
+
+
+def test_parse_probe_debian():
+    from fdtui.java_setup import parse_probe
+    p = parse_probe('FDTUI_UNAME Linux x86_64\nFDTUI_OS_ID=debian\nFDTUI_OS_PRETTY_NAME="Debian GNU/Linux 13"\n'
+                    "FDTUI_PM apt-get\nFDTUI_UID 1000\nFDTUI_ROOTCMD sudo\n"
+                    "FDTUI_AVAIL openjdk-17-jre-headless\nFDTUI_AVAIL openjdk-21-jre-headless\nFDTUI_DONE\n")
+    assert not p.ok and p.problem == "no Java" and p.platform == "Debian GNU/Linux 13 (x86_64)"
+    p = parse_probe('FDTUI_JAVA_PATH /usr/bin/java\nFDTUI_JAVA java version "1.7.0_80"\nFDTUI_DONE\n')
+    assert p.major == 7 and not p.ok and "too old" in p.problem
+    p = parse_probe("FDTUI_AVAIL java-21-openjdk-headless.x86_64\n")
+    assert p.available == ["java-21-openjdk-headless"]
+
+
+@pytest.mark.parametrize("kw,package,command", [
+    (dict(os_id="debian", managers=["apt-get"], available=["openjdk-17-jre-headless", "openjdk-28-jre-headless"]),
+     "openjdk-28-jre-headless", "sudo apt-get update && sudo apt-get install -y openjdk-28-jre-headless"),
+    (dict(os_id="ubuntu", managers=["apt-get"]), "default-jre-headless", None),
+    (dict(os_id="rocky", os_like=["rhel", "centos", "fedora"], managers=["dnf", "yum"]),
+     "java-21-openjdk-headless", "sudo dnf install -y java-21-openjdk-headless"),
+    (dict(os_id="centos", managers=["yum"], available=["java-11-openjdk-headless", "java-17-openjdk-headless"]),
+     "java-17-openjdk-headless", "sudo yum install -y java-17-openjdk-headless"),
+    (dict(os_id="arch", managers=["pacman"], uid=0, root_cmds=[]),
+     "jre-openjdk-headless", "pacman -S --needed --noconfirm jre-openjdk-headless"),
+    (dict(os_id="alpine", managers=["apk"], root_cmds=["doas"]), "openjdk21-jre-headless",
+     "doas apk add openjdk21-jre-headless"),
+    (dict(os_id="opensuse-leap", managers=["zypper"], root_cmds=[]), "java-21-openjdk-headless",
+     "su root -c 'zypper --non-interactive install java-21-openjdk-headless'"),
+    (dict(system="FreeBSD", os_id="freebsd", managers=["pkg"]), "openjdk21", "sudo pkg install -y openjdk21"),
+    (dict(system="Darwin", managers=["brew"]), "Eclipse Temurin JDK (Homebrew cask temurin)",
+     "brew install --cask temurin"),
+    (dict(system="Darwin", managers=[]), "a Java runtime", ""),
+    (dict(system="Haiku", managers=[]), "a Java runtime (8 or newer)", ""),
+])
+def test_plan_install(kw, package, command):
+    from fdtui.java_setup import plan_install
+    plan = plan_install(_probe(**kw))
+    assert plan.package == package
+    if command is not None:
+        assert plan.command == command
+
+
+def test_interactive_install_argv():
+    from fdtui.java_setup import interactive_install_argv
+    argv, env = interactive_install_argv("sudo apt-get install -y x", None, Config())
+    assert argv == ["sh", "-c", "sudo apt-get install -y x"] and env == {}
+    argv, _ = interactive_install_argv("sudo apt-get install -y x", parse_url("fdt://me@h:2222"), Config())
+    assert argv[0] == "ssh" and "-t" in argv and "-T" not in argv
+    assert argv[-2:] == ["h", "sh -c 'sudo apt-get install -y x'"]
+
+
+def test_jar_path_falls_back_to_packaged_jar(tmp_path, monkeypatch):
+    import fdtui.config as c
+    default, system = tmp_path / "conf" / "fdt.jar", tmp_path / "share" / "fdt.jar"
+    monkeypatch.setattr(c, "DEFAULT_JAR", default)
+    monkeypatch.setattr(c, "SYSTEM_JAR", system)
+    cfg = FdtConfig(jar=str(default))
+    assert cfg.jar_path == default  # neither exists: download to the default place
+    system.parent.mkdir()
+    system.write_bytes(b"PK")
+    assert cfg.jar_path == system
+    default.parent.mkdir()
+    default.write_bytes(b"PK")
+    assert cfg.jar_path == default  # the user's own copy wins
+    assert FdtConfig(jar=str(tmp_path / "custom.jar")).jar_path == tmp_path / "custom.jar"

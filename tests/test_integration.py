@@ -188,10 +188,13 @@ async def test_move_removes_source_only_after_verified_copy(tmp_path, scheme, po
     make_tree(tmp_path / "local")
     (tmp_path / "remote").mkdir()
     (tmp_path / "back").mkdir()
-    conn = Connection(parse_url(f"{scheme}://{HOST}"), make_cfg(port), lambda l, m: None)
+    def log(level, message):
+        print(time.strftime("%H:%M:%S"), level, message)
+
+    conn = Connection(parse_url(f"{scheme}://{HOST}"), make_cfg(port), log)
     await conn.open()
     try:
-        q = TransferQueue(lambda: None, lambda l, m: None)
+        q = TransferQueue(lambda: None, log)
         up = q.add(UP, str(tmp_path / "local" / "tree"), str(tmp_path / "remote"), "tree", True, 0, conn,
                    verify=True, action=MOVE)
         await run_queue(q)
@@ -224,5 +227,55 @@ async def test_sftp_upload_reports_progress(tmp_path):
         await run_queue(q)
         assert job.state == State.DONE, job.error
         assert any(0 < b < job.size for b in seen), "no intermediate progress seen"
+    finally:
+        await conn.close()
+
+
+@pytest.mark.parametrize("scheme,port", [("fdt", 54436), ("sftp", 0)])
+async def test_priority_5_pauses_running_job(tmp_path, scheme, port):
+    """Setting priority 5 pauses the running copy, runs the urgent one, then resumes."""
+    big = tmp_path / "big.bin"
+    big.write_bytes(os.urandom(48 * 1024 * 1024))
+    small = tmp_path / "urgent.txt"
+    small.write_text("urgent")
+    (tmp_path / "remote").mkdir()
+    cfg = make_cfg(port)
+    if scheme == "fdt":
+        cfg.fdt.extra_args = ["-limit", "4M"]
+    msgs = []
+
+    def log(level, message):
+        msgs.append(message)
+        print(time.strftime("%H:%M:%S"), level, message)
+
+    conn = Connection(parse_url(f"{scheme}://{HOST}"), cfg, log)
+    if scheme == "sftp":
+        conn.fs.open_commands_orig = conn.fs.open_commands
+        conn.fs.open_commands = lambda: conn.fs.open_commands_orig() + ["set net:limit-rate 8M"]
+    await conn.open()
+    try:
+        q = TransferQueue(lambda: None, log)
+        slow = q.add(UP, str(big), str(tmp_path / "remote"), "big.bin", False, big.stat().st_size, conn)
+        urgent = q.add(UP, str(small), str(tmp_path / "remote"), "urgent.txt", False, 6, conn)
+        assert q.start()
+        async with asyncio.timeout(60):
+            while slow.transferred == 0:
+                await asyncio.sleep(0.2)
+        note = q.set_priority(urgent, 5)
+        assert "pausing" in note, note
+        async with asyncio.timeout(120):
+            while urgent.state != State.DONE:
+                assert urgent.state != State.FAILED, urgent.error
+                await asyncio.sleep(0.2)
+        assert slow.state in (State.QUEUED, State.RUNNING) and slow.resume
+        if scheme == "fdt":
+            cfg.fdt.extra_args = []
+        await run_queue(q) if not q.running else None
+        async with asyncio.timeout(300):
+            while q.running:
+                await asyncio.sleep(0.2)
+        assert slow.state == State.DONE, slow.error
+        assert (tmp_path / "remote" / "urgent.txt").read_text() == "urgent"
+        assert filecmp.cmp(big, tmp_path / "remote" / "big.bin", shallow=False)
     finally:
         await conn.close()

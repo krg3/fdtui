@@ -28,6 +28,10 @@ MOVE = "move"  # copy, then delete the source once the copy (and any verificatio
 
 STALL_ATTEMPTS = 3  # FDT runs per batch when the client stalls (see run_fdt_job)
 
+# Job priorities: higher runs sooner. URGENT pauses whatever is running and goes first.
+PRIORITY_MIN, PRIORITY_DEFAULT, PRIORITY_MAX = 1, 3, 5
+URGENT = PRIORITY_MAX
+
 
 class State(str, Enum):
     QUEUED = "Queued"
@@ -62,6 +66,18 @@ class Job:
     action: str = COPY
     started_at: datetime | None = None  # wall clock, for the activity log
     ended_at: datetime | None = None
+    priority: int = PRIORITY_DEFAULT
+    resume: bool = False  # a partial copy may exist (stopped or paused): continue it
+    removing: bool = False  # deleting the source of a move: must not be interrupted
+
+    @property
+    def pending(self) -> bool:
+        return self.state in (State.QUEUED, State.STOPPED)
+
+    @property
+    def preemptible(self) -> bool:
+        """Can be paused for an urgent job: while transferring, not verifying or deleting."""
+        return self.state == State.RUNNING and not self.removing
 
     @property
     def method(self) -> str:
@@ -84,6 +100,12 @@ Notify = Callable[[], None]
 
 
 class TransferQueue:
+    """Jobs run one at a time, highest priority first; equal priorities in the order added.
+
+    ``jobs`` is kept in display order: finished jobs, then the running one, then the
+    pending ones in the order they will run.
+    """
+
     def __init__(self, notify: Notify, log: fdt.LogFn, on_finished: Callable[[Job], None] | None = None):
         self.notify = notify
         self.log = log
@@ -92,38 +114,85 @@ class TransferQueue:
         self.current: Job | None = None
         self._ids = itertools.count(1)
         self._task: asyncio.Task | None = None
+        self._job_task: asyncio.Task | None = None
+        self._preempt_for: Job | None = None  # set while pausing the current job for an urgent one
 
     @property
     def running(self) -> bool:
         return self._task is not None and not self._task.done()
 
+    def _sort(self) -> None:
+        def key(j: Job) -> tuple[int, int]:
+            if j is self.current:
+                return (1, 0)
+            if j.pending:
+                return (2, -j.priority)
+            return (0, 0)
+
+        self.jobs.sort(key=key)  # stable: equal keys keep the order they were added in
+
+    def next_job(self) -> Job | None:
+        self._sort()
+        return next((j for j in self.jobs if j.pending), None)
+
     def add(self, direction: str, src: str, dest_dir: str, name: str, is_dir: bool, size: int,
-            conn: Connection, verify: bool = False, action: str = COPY) -> Job:
+            conn: Connection, verify: bool = False, action: str = COPY, priority: int = PRIORITY_DEFAULT) -> Job:
         job = Job(next(self._ids), direction, name, src, dest_dir, is_dir, conn, size=0 if is_dir else size,
-                  verify=verify, action=action)
+                  verify=verify, action=action, priority=priority)
         self.jobs.append(job)
+        self._sort()
         self.notify()
         return job
 
     def start(self) -> bool:
         if self.running:
             return False
-        if not any(j.state in (State.QUEUED, State.STOPPED) for j in self.jobs):
+        if not any(j.pending for j in self.jobs):
             return False
         self._task = asyncio.create_task(self._loop())
         self.notify()
         return True
 
     async def stop(self) -> None:
-        """Stop the queue, aborting the running transfer. Finished directories are kept."""
+        """Stop the queue, aborting the running transfer. Finished directories are kept.
+        A move that is already deleting its source finishes that first."""
         task, self._task = self._task, None
         if task and not task.done():
+            jt = self._job_task
+            if self.current is not None and self.current.removing and jt is not None and not jt.done():
+                self.log("info", f"#{self.current.id} finishing removal of the source before stopping")
+                await asyncio.wait({jt})
             task.cancel()
             try:
                 await task
             except asyncio.CancelledError:
                 pass
         self.notify()
+
+    def set_priority(self, job: Job, priority: int) -> str:
+        """Change a job's priority (clamped to 1..5). Setting 5 on a pending job pauses
+        the running job, unless that is urgent too or can't be interrupted, and starts
+        the queue if it was stopped. Returns a note for the message log."""
+        priority = max(PRIORITY_MIN, min(PRIORITY_MAX, priority))
+        if priority == job.priority:
+            return ""
+        job.priority = priority
+        self._sort()
+        note = f"#{job.id} {job.name}: priority {priority}"
+        if priority == URGENT and job.pending:
+            cur = self.current
+            if self.running and cur is not None and cur is not job:
+                if cur.priority < URGENT and cur.preemptible and self._job_task and not self._job_task.done():
+                    self._preempt_for = job
+                    self._job_task.cancel()
+                    note += f"; pausing #{cur.id} {cur.name} to start it now"
+                else:
+                    note += "; it runs next"
+            elif not self.running:
+                self.start()
+                note += "; queue started"
+        self.notify()
+        return note
 
     def remove(self, job: Job) -> bool:
         if job is self.current:
@@ -132,22 +201,14 @@ class TransferQueue:
         self.notify()
         return True
 
-    def move(self, job: Job, delta: int) -> bool:
-        """Move a job up (delta < 0, sooner) or down (later) in the queue."""
-        i = self.jobs.index(job)
-        j = max(0, min(len(self.jobs) - 1, i + delta))
-        if i == j:
-            return False
-        self.jobs.insert(j, self.jobs.pop(i))
-        self.notify()
-        return True
-
     def requeue(self, job: Job) -> None:
         if job.state in (State.FAILED, State.STOPPED, State.DONE):
             if job.state == State.DONE:
                 job.done_batches.clear()
                 job.done_bytes = 0
+                job.resume = False
             job.state, job.error, job.verified = State.QUEUED, "", None
+            self._sort()
             self.notify()
 
     def clear_finished(self) -> None:
@@ -160,19 +221,35 @@ class TransferQueue:
         self.notify()
 
     async def _loop(self) -> None:
-        while True:
-            job = next((j for j in self.jobs if j.state in (State.QUEUED, State.STOPPED)), None)
-            if job is None:
-                self.log("info", "Transfer queue finished")
-                break
-            await self._run(job)
-        self.current = None
-        self._task = None
-        self.notify()
+        try:
+            while self._task is asyncio.current_task():
+                job = self.next_job()
+                if job is None:
+                    self.log("info", "Transfer queue finished")
+                    break
+                self._job_task = asyncio.create_task(self._run(job))
+                try:
+                    await self._job_task
+                except asyncio.CancelledError:
+                    if self._preempt_for is not None and self._task is not None:
+                        self._preempt_for = None  # only the job was cancelled: go on with the urgent one
+                        continue
+                    raise
+        finally:
+            if self._job_task and not self._job_task.done():
+                self._job_task.cancel()
+            self._job_task = None
+            self._preempt_for = None
+            self.current = None
+            if self._task is asyncio.current_task():
+                self._task = None
+            self._sort()
+            self.notify()
 
     async def _run(self, job: Job) -> None:
         self.current = job
-        job.state, job.error, job.rate = State.RUNNING, "", 0
+        self._sort()
+        job.state, job.error, job.rate, job.removing = State.RUNNING, "", 0, False
         job.started = time.monotonic()
         job.started_at, job.ended_at = datetime.now(), None
         arrow = "→" if job.direction == UP else "←"
@@ -188,29 +265,40 @@ class TransferQueue:
             if job.verify:
                 await verify_job(job, self.notify, self.log)
             if job.action == MOVE:
+                job.removing, job.detail = True, "removing source"
+                self.notify()
                 try:
-                    await remove_source(job, self.log)
+                    await asyncio.shield(remove_source(job, self.log))
                 except Exception as e:  # noqa: BLE001
                     raise RuntimeError(f"copied, but removing the source failed: {e}") from e
         except asyncio.CancelledError:
-            job.state, job.rate, job.cur_bytes = State.STOPPED, 0, 0
+            job.rate, job.cur_bytes, job.resume, job.removing = 0, 0, True, False
             job.ended_at = datetime.now()
-            self.log("warn", f"#{job.id} {job.name} stopped")
             self.current = None
-            self._finished(job)
+            urgent = self._preempt_for
+            if urgent is not None:
+                job.state = State.QUEUED  # paused, not stopped: it continues after the urgent job
+                self.log("warn", f"#{job.id} {job.name} paused for priority-5 job #{urgent.id} {urgent.name}")
+            else:
+                job.state = State.STOPPED
+                self.log("warn", f"#{job.id} {job.name} stopped")
+                self._finished(job)
+            self._sort()
             raise
         except Exception as e:  # noqa: BLE001 - any failure fails the job, the queue goes on
             job.state, job.error, job.rate, job.cur_bytes = State.FAILED, str(e), 0, 0
             self.log("error", f"#{job.id} {job.name} failed: {e}")
         else:
-            job.state, job.rate, job.cur_bytes = State.DONE, 0, 0
+            job.state, job.rate, job.cur_bytes, job.resume = State.DONE, 0, 0, False
             job.done_bytes = max(job.done_bytes, job.size)
             secs = time.monotonic() - (job.started or time.monotonic())
             note = ", sha256 verified" if job.verified else ""
             note += ", source removed" if job.action == MOVE else ""
             self.log("ok", f"#{job.id} {job.name} done ({human_size(job.size)} in {secs:.0f}s{note})")
         job.ended_at = datetime.now()
+        job.removing = False
         self.current = None
+        self._sort()
         self._finished(job)
         self.notify()
 
@@ -331,10 +419,14 @@ async def run_lftp_job(job: Job, notify: Notify, log: fdt.LogFn) -> None:
     job.files = [i.rel for i in items if not i.is_dir]
     if job.is_dir:
         job.size = sum(i.size for i in items)
+    # After a stop or a pause, continue partial files instead of starting over.
+    cont_mirror, cont_file = ("--continue ", "-c ") if job.resume else ("", "")
     if job.direction == DOWN:
-        cmd = f"mirror {lq(job.src)} {lq(target)}" if job.is_dir else f"get {lq(job.src)} -o {lq(target)}"
+        cmd = (f"mirror {cont_mirror}{lq(job.src)} {lq(target)}" if job.is_dir
+               else f"get {cont_file}{lq(job.src)} -o {lq(target)}")
     else:
-        cmd = f"mirror -R {lq(job.src)} {lq(target)}" if job.is_dir else f"put {lq(job.src)} -o {lq(target)}"
+        cmd = (f"mirror -R {cont_mirror}{lq(job.src)} {lq(target)}" if job.is_dir
+               else f"put {cont_file}{lq(job.src)} -o {lq(target)}")
     notify()
 
     last = [0.0, time.monotonic()]
@@ -402,12 +494,20 @@ async def remove_source(job: Job, log: fdt.LogFn) -> None:
 # -- formatting ---------------------------------------------------------------
 
 
+IEC_UNITS = ("B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB")
+
+
 def human_size(n: float) -> str:
-    for unit in ("B", "K", "M", "G", "T"):
-        if abs(n) < 1024 or unit == "T":
-            return f"{n:.0f}{unit}" if unit == "B" else f"{n:.1f}{unit}"
+    """Size with an IEC binary prefix (1 KiB = 1024 B), at most 8 characters: "512 B", "12.3 MiB", "740 GiB"."""
+    for unit in IEC_UNITS:
+        if unit == "B" and abs(n) < 1024:
+            return f"{n:.0f} B"
+        if abs(round(n, 1)) < 100:
+            return f"{n:.1f} {unit}"
+        if abs(round(n)) < 1024 or unit == IEC_UNITS[-1]:
+            return f"{n:.0f} {unit}"
         n /= 1024
-    return f"{n:.1f}T"
+    return f"{n:.0f} {IEC_UNITS[-1]}"  # not reached
 
 
 def human_rate(bps: float) -> str:

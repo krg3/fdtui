@@ -17,13 +17,31 @@ REQUIREMENTS
   Remote:  an ssh/sftp server; for fdt:// also Java and fdt.jar
            sha256sum or shasum for verification (optional)
 
-fdtui looks for fdt.jar at ~/.config/fdtui/fdt.jar. If it isn't there, fdtui
-downloads it at start-up (with lftp, wget or curl) from
+fdtui looks for fdt.jar at ~/.config/fdtui/fdt.jar, then at
+/usr/share/fdtui/fdt.jar (installed by the Debian package). If neither is
+there, fdtui downloads it at start-up (with lftp, wget or curl) from
 https://github.com/fast-data-transfer/fdt/releases/download/0.27.0/fdt.jar
 The server needs its own copy, by default at ~/.config/fdtui/fdt.jar there too.
 When you connect with fdt://, fdtui checks for it and, if it is missing,
-copies the local jar over sftp, with a progress bar. It also warns if the
-server has no Java.
+copies the local jar over sftp, with a progress bar.
+
+FDT needs Java 8 or newer on both computers. When you connect with fdt://,
+fdtui checks both sides. If either has no Java (or one that is too old), a
+dialog shows the system it found and the package and command that install a
+headless Java runtime there, for example:
+
+  Debian, Ubuntu       openjdk-NN-jre-headless (the newest apt offers)   apt-get
+  Fedora               java-NN-openjdk-headless / java-latest-...        dnf
+  RHEL, Rocky, Alma    java-21-openjdk-headless (or the newest offered)  dnf / yum
+  Arch, Manjaro        jre-openjdk-headless                              pacman
+  openSUSE             java-21-openjdk-headless                          zypper
+  Alpine               openjdkNN-jre-headless                            apk
+  FreeBSD              openjdk21                                         pkg
+  macOS                Eclipse Temurin (Homebrew cask temurin)           brew
+
+"Install" hands the terminal to the command (over `ssh -t` for the server), so
+sudo, doas or su can ask for a password, then checks Java again. Where fdtui
+doesn't know the system, the dialog says so and you install Java by hand.
 
 
 INSTALL
@@ -34,6 +52,19 @@ INSTALL
 
   fdtui [URL] [-d LOCAL_DIR]          # URL connects on start, e.g. fdt://me@host
 
+
+DEBIAN PACKAGE
+
+  sudo apt install debhelper dh-python pybuild-plugin-pyproject python3-all python3-setuptools
+  dpkg-buildpackage -us -uc -b        # writes ../fdtui_0.1.0_all.deb
+  sudo apt install ../fdtui_0.1.0_all.deb
+
+The package depends on Debian's python3-textual (8 or newer, as in Debian
+forky/sid) and lftp, and includes fdt.jar 0.27.0 in /usr/share/fdtui/. fdtui
+uses that jar unless ~/.config/fdtui/fdt.jar exists, so nothing is downloaded.
+fdt.jar isn't kept in git: the build fetches it into vendor/ and checks it
+against debian/fdt.jar.sha256. To use a copy you already have, run
+`sh debian/get-fdt-jar path/to/fdt.jar` first.
 
 CONNECTING (F9)
 
@@ -54,30 +85,71 @@ inline suggestion. Turn this off, or forget the list, in Settings (S).
 KEYS
 
   F1  help (keys, URL examples)          F2  edit the file under the cursor
-  F3  lower the highlighted transfer's priority    F4  raise its priority
+  F3  lower the highlighted transfer's priority (1-5)    F4  raise it
   F5  queue a copy to the other panel    F6  queue a move (delete the source after)
   F7  make directory    F8  delete    F9  connect    F10  quit
 
-  Tab              switch panel              Enter / Backspace   open dir / parent
+  Tab, Shift+Tab   next / previous pane      Enter / Backspace   open dir / parent
   Insert           mark and move down (also Space)   + - *       mark all / none / invert
+  Home, End        first / last entry        /                   search (filter as you type)
   T                transfer queue            A                   activity log
   S                settings                  P                   start / stop the queue
   Shift+F6         rename                    Ctrl+R              rescan
   Ctrl+\, Ctrl+B   bookmarks                 Ctrl+D              disconnect
-  Ctrl+H           show dot files
-  In the queue:    Delete removes a job, R retries a failed one, C clears done ones
+  Ctrl+H           show dot files            I                   information
+  In the queue:    1-5 set the priority, Delete or F8 removes a job, R retries, C clears done ones
+
+Tab moves through the three panes: local panel, remote panel, then the bottom
+pane (the transfer queue, or the activity log after A). Home, End and / work in
+all of them.
+
+The mouse works too: click a file (or any pane) to move the cursor and focus
+there, and click the function key bar at the bottom to run that key. Double-
+click a directory to open it, ".." to go up, or a file to copy it to the other
+panel's directory: it is queued with your default verify setting and the queue
+starts, without the F5 dialog. Double-clicking the remote panel while
+disconnected opens Connect. The wheel scrolls lists.
+
+When you mark entries with Insert, the panel's bottom border shows how many
+directories and files are marked and their total size. Directory sizes are
+worked out in the background (on the server over ssh where possible) and shown
+in the Size column; "(counting…)" means some are still being added up.
+
+/ opens a search line at the bottom of the pane. Typing narrows the list to
+names containing what you type (ignoring case); a pattern with * or ? matches
+whole names, e.g. *.txt. Enter keeps the filter and returns to the list, Esc
+clears it. Changing directory clears it too. + (mark all) marks only what the
+filter shows.
 
 F5 and F6 queue the marked files (or the one under the cursor) for transfer to
-the other panel's directory. P starts the queue, which runs one job at a time,
-in queue order (F3/F4 reorder it). Stopping the queue aborts the running job.
-Directories it had already finished are skipped when the job runs again.
+the other panel's directory. P starts the queue, which runs one job at a time.
+Stopping the queue aborts the running job; directories it had already finished
+are skipped, and partial files continued (sftp), when the job runs again.
+
+Each job has a priority from 1 to 5, shown in the P column; new jobs get 3.
+Higher priorities run first, and jobs with the same priority run in the order
+they were queued. The queue is listed in the order it will run. Set a priority
+with the number keys in the queue, or F3 (lower) / F4 (raise) from anywhere.
+Priority 5 is urgent: it pauses the running transfer at once and starts the
+urgent job (starting the queue if it was stopped). The paused job goes back in
+the queue and continues afterwards. A job that is verifying, or deleting its
+source after a move, is not interrupted; the urgent job runs right after it.
 
 A move (F6) deletes the source only after the transfer succeeded. If you ticked
 "Verify", the source is deleted only after verification succeeds.
 
-F2 opens the file in $VISUAL, $EDITOR, or else nano/vim/vi. A remote file is
-fetched into a temporary directory under /tmp. When the editor exits, the file
-is sent back if it changed.
+F2 opens the file in nano, or vim if there is no nano, or vi. Set another
+editor (e.g. "emacs -nw") in Settings. A remote file is fetched into a
+temporary directory under /tmp. When the editor exits, the file is sent back
+if it changed.
+
+I shows information about the directory under the cursor (or the panel's own
+directory, on ".."): name, full path, number of files and directories, total
+size, and disk usage as `du -sh` reports it. On sftp://, fish:// and fdt://
+servers the counting runs on the server over ssh; on others it lists the tree
+through lftp. On a file, I shows its size, time and permissions.
+
+Sizes are shown with IEC binary prefixes: 1 KiB = 1024 bytes, then MiB, GiB, TiB.
 
 The F5/F6 dialog has a "Verify with sha256" box (default: [transfer] verify).
 After each copy, every file is hashed on both sides: locally with Python's
@@ -102,7 +174,8 @@ tab-separated, one transfer per line:
 SETTINGS (S)
 
 Theme (previewed as you move through the list), transfer history on/off,
-remembering servers on/off, verification on by default, and dot files. Save
+remembering servers on/off, verification on by default, dot files, and the
+F2 editor (empty means nano, else vim, else vi). Save
 writes them to fdtui.conf, keeping the rest of the file as it is.
 
 
@@ -135,6 +208,7 @@ CONFIGURATION
   [ui]
   theme = "dark-blue"
   show_hidden = false
+  editor = ""                 # F2 editor; empty: nano, else vim, else vi
 
   [history]
   enabled = true              # keep history.log
@@ -185,26 +259,7 @@ HOW FDT TRANSFERS WORK
   line, fdtui kills it, restarts the server and retries (up to 3 runs in all).
 
 
-LAYOUT
+LICENSE
 
-  fdtui/app.py          Textual app, key bindings, actions
-  fdtui/ui/             panels, dialogs, transfer pane, F-key bar
-  fdtui/fs/local.py     local filesystem
-  fdtui/fs/lftp.py      long-running lftp process for remote browsing
-  fdtui/fdt.py          remote FDT server over ssh, FDT client, progress parsing
-  fdtui/transfer.py     transfer queue; FDT jobs and lftp jobs
-  fdtui/verify.py       sha256 verification (local hashlib, remote sha256sum over ssh)
-  fdtui/jar.py          downloading fdt.jar
-  fdtui/remote_setup.py checking for / copying fdt.jar to a server, Java check
-  fdtui/activity.py     activity log and history.log
-  fdtui/themes.py       color palettes
-  fdtui/connection.py   one server connection (lftp session + FDT server)
-
-
-TESTS
-
-  .venv/bin/pytest tests/test_units.py
-  # end to end against a real ssh host (localhost works):
-  FDTUI_IT_HOST=localhost FDTUI_IT_JAR=~/fdt.jar FDTUI_IT_REMOTE_JAR=$HOME/fdt.jar \
-      .venv/bin/pytest tests/test_integration.py
-  # add FDTUI_IT_NET=1 to also test downloading fdt.jar
+fdtui is licensed under the GNU General Public License, version 3 (see LICENSE).
+The Debian package also contains fdt.jar from FDT, which is Apache-2.0 licensed.

@@ -1,15 +1,11 @@
-"""Preparing an fdt:// server: make sure it has fdt.jar (uploading ours over sftp) and Java."""
+"""Preparing an fdt:// server: make sure it has fdt.jar (uploading ours over sftp)."""
 
 from __future__ import annotations
 
-import asyncio
-import os
 import posixpath
-import shlex
 from collections.abc import Callable
 
 from .connection import Connection
-from .fdt import ssh_base_args
 from .fs.lftp import LftpError, lq, run_lftp_batch
 
 ProgressFn = Callable[[int, int], None]  # (bytes sent, total)
@@ -46,23 +42,3 @@ async def upload_jar(conn: Connection, target: str, on_progress: ProgressFn) -> 
     if size != total:
         raise LftpError(f"uploaded fdt.jar has {size} bytes, expected {total}")
     on_progress(total, total)
-
-
-async def remote_has_java(conn: Connection) -> bool | None:
-    """True/False if we could check over ssh, None if we couldn't (e.g. no ssh access)."""
-    try:
-        args, env = ssh_base_args(conn.info, conn.cfg)
-    except Exception:  # noqa: BLE001
-        return None
-    java = shlex.quote(conn.cfg.fdt.remote_java)
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *args, f"command -v {java} >/dev/null 2>&1 && echo FDTUI_JAVA_OK",
-            stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
-            start_new_session=True, env={**os.environ, **env})
-        out, _ = await asyncio.wait_for(proc.communicate(), 30)
-    except (OSError, asyncio.TimeoutError):
-        return None
-    if proc.returncode == 255:
-        return None
-    return b"FDTUI_JAVA_OK" in out

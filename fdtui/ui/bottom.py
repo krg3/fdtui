@@ -14,6 +14,7 @@ from ..activity import Activity, ActivityLog
 from ..themes import Palette
 from ..transfer import MOVE, UP, Job, State, TransferQueue, human_rate, human_size
 from .panel import palette
+from .search import matches
 
 
 def state_style(p: Palette, state: State) -> str:
@@ -35,18 +36,59 @@ def progress_bar(p: Palette, pct: float | None, width: int = 8) -> Text:
                          (f" {pct:3.0f}%", p.title_fg))
 
 
-class TransferTable(DataTable):
-    BINDINGS = [
-        Binding("delete", "remove_job", "Remove", show=False),
+class ListKeys:
+    """Home/End and "/" (search) for the tables in the bottom pane."""
+
+    def action_cursor_first(self) -> None:
+        if self.row_count:  # type: ignore[attr-defined]
+            self.move_cursor(row=0, animate=False)  # type: ignore[attr-defined]
+
+    def action_cursor_last(self) -> None:
+        if self.row_count:  # type: ignore[attr-defined]
+            self.move_cursor(row=self.row_count - 1, animate=False)  # type: ignore[attr-defined]
+
+    def action_search(self) -> None:
+        self.post_message(SearchRequested(self))  # type: ignore[arg-type]
+
+    def action_clear_filter(self) -> None:
+        if getattr(self, "filter", ""):
+            self.post_message(SearchRequested(self, clear=True))  # type: ignore[arg-type]
+
+
+class SearchRequested(Message):
+    """"/" (or Escape, with clear=True) in a bottom table; the app shows the search bar."""
+
+    def __init__(self, table: DataTable, clear: bool = False):
+        super().__init__()
+        self.table = table
+        self.clear = clear
+
+
+LIST_BINDINGS = [
+    Binding("home", "cursor_first", "First", show=False),
+    Binding("end", "cursor_last", "Last", show=False),
+    Binding("slash", "search", "Search", show=False),
+    Binding("escape", "clear_filter", "Clear filter", show=False),
+]
+
+
+class TransferTable(ListKeys, DataTable):
+    BINDINGS = LIST_BINDINGS + [
+        Binding("delete,f8", "remove_job", "Remove", show=False),
         Binding("r", "retry_job", "Retry", show=False),
         Binding("c", "clear_done", "Clear finished", show=False),
+        *[Binding(str(n), f"set_priority({n})", f"Priority {n}", show=False) for n in range(1, 6)],
     ]
 
     class JobAction(Message):
-        def __init__(self, action: str, job_id: int | None):
+        def __init__(self, action: str, job_id: int | None, value: int = 0):
             super().__init__()
             self.action = action
             self.job_id = job_id
+            self.value = value
+
+    def action_set_priority(self, n: int) -> None:
+        self.post_message(self.JobAction("priority", self._current_id(), n))
 
     def _current_id(self) -> int | None:
         if self.row_count == 0:
@@ -67,13 +109,14 @@ class TransferTable(DataTable):
 class TransferPane(TransferTable):
     """Shows the jobs of a TransferQueue."""
 
-    COLUMNS = [("id", "#", 3), ("dir", "", 1), ("name", "Name", None), ("size", "Size", 7),
-               ("progress", "Progress", 13), ("rate", "Rate", 9), ("state", "Status", 16)]
+    COLUMNS = [("id", "#", 3), ("pri", "P", 1), ("dir", "", 1), ("name", "Name", None), ("size", "Size", 8),
+               ("progress", "Progress", 13), ("rate", "Rate", 10), ("state", "Status", 16)]
 
     def __init__(self, queue: TransferQueue, **kw):
         super().__init__(cursor_type="row", show_row_labels=False, **kw)
         self.queue = queue
-        self._shown: list[int] = []
+        self._shown: list = []
+        self.filter = ""
 
     def on_mount(self) -> None:
         self._layout()
@@ -82,12 +125,18 @@ class TransferPane(TransferTable):
         self._layout()
 
     def _layout(self) -> None:
-        """(Re)build columns so Name takes whatever width is left."""
-        fixed = sum(w for _, _, w in self.COLUMNS if w) + len(self.COLUMNS) * 2 * self.cell_padding
-        name_w = max(8, self.size.width - fixed - 1)
+        """(Re)build columns so Name takes whatever width is left; in a narrow pane
+        the Status column gives up space first (down to 6), so nothing scrolls sideways."""
+        widths = {k: w for k, _, w in self.COLUMNS}
+        avail = self.size.width - 1 - len(self.COLUMNS) * 2 * self.cell_padding
+        rest = avail - sum(w for w in widths.values() if w)
+        if rest < 8:
+            widths["state"] = max(6, widths["state"] - (8 - rest))
+            rest = avail - sum(w for w in widths.values() if w)
+        widths["name"] = max(4, rest)
         self.clear(columns=True)
-        for key, label, width in self.COLUMNS:
-            self.add_column(label, key=key, width=width or name_w)
+        for key, label, _ in self.COLUMNS:
+            self.add_column(label, key=key, width=widths[key])
         self._shown = []
         self.sync()
 
@@ -96,7 +145,7 @@ class TransferPane(TransferTable):
         arrow = Text("↑", style=f"bold {p.link}") if job.direction == UP else Text("↓", style=f"bold {p.exec}")
         label = ("/" if job.is_dir else "") + job.name + (" (move)" if job.action == MOVE else "")
         name = Text(label, style=f"bold {p.dir}" if job.is_dir else p.panel_fg, no_wrap=True, overflow="ellipsis")
-        size = human_size(job.size) if job.size else ("?" if job.is_dir else "0B")
+        size = human_size(job.size) if job.size else ("?" if job.is_dir else "0 B")
         state = job.state.value
         if job.state in (State.RUNNING, State.VERIFYING) and job.detail:
             state = f"{state} {job.detail}"
@@ -106,8 +155,10 @@ class TransferPane(TransferTable):
             state = f"Failed: {job.error}"
         elif job.state == State.QUEUED:
             state = f"Queued ({job.method})"
+        pri_style = {5: f"bold {p.error}", 4: f"bold {p.warn}", 3: p.panel_fg}.get(job.priority, p.dim)
         return {
             "id": str(job.id),
+            "pri": Text(str(job.priority), style=pri_style),
             "dir": arrow,
             "name": name,
             "size": Text(size, justify="right"),
@@ -116,19 +167,25 @@ class TransferPane(TransferTable):
             "state": Text(state, style=state_style(p, job.state), no_wrap=True, overflow="ellipsis"),
         }
 
+    def visible_jobs(self) -> list[Job]:
+        return [j for j in self.queue.jobs if matches(j.name, self.filter)]
+
     def sync(self) -> None:
-        ids = [j.id for j in self.queue.jobs]
+        jobs = self.visible_jobs()
+        ids = [j.id for j in jobs]
         if ids != self._shown:
-            row = self.cursor_row
+            # Rebuild, keeping the cursor on the same job (the list re-sorts by priority).
+            keep, row = self._current_id(), self.cursor_row
             self.clear()
-            for job in self.queue.jobs:
+            for job in jobs:
                 c = self._cells(job)
                 self.add_row(*(c[k] for k, _, _ in self.COLUMNS), key=str(job.id))
             self._shown = ids
             if self.row_count:
-                self.move_cursor(row=min(row, self.row_count - 1), animate=False)
+                target = ids.index(keep) if keep in ids else min(row, self.row_count - 1)
+                self.move_cursor(row=target, animate=False)
         else:
-            for job in self.queue.jobs:
+            for job in jobs:
                 for k, v in self._cells(job).items():
                     self.update_cell(str(job.id), k, v)
 
@@ -136,7 +193,8 @@ class TransferPane(TransferTable):
         q = self.queue
         n_done = sum(1 for j in q.jobs if j.state == State.DONE)
         status = "running" if q.running else "stopped"
-        return f" Transfers: {n_done}/{len(q.jobs)} done, queue {status} "
+        shown = f", /{self.filter}: {len(self._shown)} shown" if self.filter else ""
+        return f" Transfers: {n_done}/{len(q.jobs)} done, queue {status}{shown} "
 
 
 def fmt_duration(seconds: float) -> str:
@@ -148,18 +206,22 @@ def fmt_duration(seconds: float) -> str:
     return f"{s // 3600}h{s % 3600 // 60:02d}m"
 
 
-class ActivityPane(DataTable):
+class ActivityPane(ListKeys, DataTable):
     """History of finished transfers, newest first."""
 
     # No cell padding (to fit more in); widths include one column of spacing.
-    COLUMNS = [("dir", "", 2), ("name", "Name", None), ("size", "Size", 8), ("start", " Started", 12),
-               ("end", " Ended", 12), ("dur", "   Took", 7), ("rate", "  Avg rate", 10),
+    COLUMNS = [("dir", "", 2), ("name", "Name", None), ("size", "Size", 9), ("start", " Started", 12),
+               ("end", " Ended", 12), ("dur", "   Took", 7), ("rate", "   Avg rate", 11),
                ("verified", " Verified", 9), ("result", " Result", 8)]
+
+    BINDINGS = LIST_BINDINGS
 
     def __init__(self, log: ActivityLog, **kw):
         super().__init__(cursor_type="row", show_row_labels=False, cell_padding=0, **kw)
         self.activity = log
         self._count = -1
+        self.filter = ""
+        self._rows: list[Activity] = []
 
     def on_mount(self) -> None:
         self._layout()
@@ -199,18 +261,20 @@ class ActivityPane(DataTable):
         if not force and len(self.activity.items) == self._count:
             return
         self.clear()
-        for i, a in enumerate(reversed(self.activity.items)):
-            self.add_row(*self._cells(a), key=str(len(self.activity.items) - i))
+        self._rows = [a for a in reversed(self.activity.items) if matches(a.name, self.filter)]
+        for i, a in enumerate(self._rows):
+            self.add_row(*self._cells(a), key=str(i))
         self._count = len(self.activity.items)
 
     def current(self) -> Activity | None:
         if self.row_count == 0:
             return None
-        return list(reversed(self.activity.items))[self.cursor_row]
+        return self._rows[self.cursor_row]
 
     def title(self) -> str:
         where = "history.log" if self.activity.enabled else "this session only; history is off"
-        return f" Activity: {len(self.activity.items)} transfers ({where}) "
+        shown = f", /{self.filter}: {len(self._rows)} shown" if self.filter else ""
+        return f" Activity: {len(self.activity.items)} transfers ({where}){shown} "
 
 
 class MessageLog(RichLog):
@@ -258,8 +322,8 @@ class FKey(Static):
 
 
 class FKeyBar(Horizontal):
-    KEYS = [(1, "Help", "help"), (2, "Edit", "edit"), (3, "PriDn", "priority(1)"),
-            (4, "PriUp", "priority(-1)"), (5, "Copy", "copy"), (6, "Move", "move"),
+    KEYS = [(1, "Help", "help"), (2, "Edit", "edit"), (3, "PriDn", "priority(-1)"),
+            (4, "PriUp", "priority(1)"), (5, "Copy", "copy"), (6, "Move", "move"),
             (7, "Mkdir", "mkdir"), (8, "Delete", "delete"), (9, "Connect", "connect"), (10, "Quit", "quit")]
 
     def compose(self):

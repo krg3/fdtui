@@ -1,0 +1,17 @@
+#!/usr/bin/make -f
+
+export PYBUILD_NAME = fdtui
+# The unit tests need python3-textual at build time and the integration tests
+# need an ssh server, so the package build doesn't run them.
+export PYBUILD_DISABLE = test
+
+%:
+	dh $@ --buildsystem=pybuild
+
+# fdt.jar isn't kept in git: fetch it (checksum verified) if vendor/ lacks it.
+execute_before_dh_auto_build:
+	sh debian/get-fdt-jar
+
+# Ship fdt.jar exactly as released, so it still matches debian/fdt.jar.sha256.
+override_dh_strip_nondeterminism:
+	dh_strip_nondeterminism -Xfdt.jar

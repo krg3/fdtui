@@ -1,0 +1,5 @@
+fdtui (0.1.0) unstable; urgency=medium
+
+  * Initial package, including fdt.jar 0.27.0.
+
+ -- krg3 <kyle.grablander@gmail.com>  Sat, 05 Dec 2026 16:37:53 +0700

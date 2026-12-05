@@ -1,3 +1,13 @@
 .venv/
 __pycache__/
 *.egg-info/
+vendor/
+# package build output
+debian/fdtui/
+debian/.debhelper/
+debian/debhelper-build-stamp
+debian/files
+debian/*.substvars
+debian/*.debhelper.log
+.pybuild/
+build/

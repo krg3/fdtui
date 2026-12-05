@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import shutil
+
 from rich.text import Text
 from textual.app import ComposeResult
 from textual.binding import Binding
@@ -11,7 +13,8 @@ from textual.suggester import SuggestFromList
 from textual.widgets import Button, Checkbox, Input, Label, OptionList, ProgressBar, Static
 from textual.widgets.option_list import Option
 
-from ..config import Bookmark, load_bookmarks, save_bookmarks
+from ..config import DEFAULT_EDITORS, Bookmark, load_bookmarks, save_bookmarks
+from ..transfer import human_size
 from ..urls import ConnInfo, URLError, parse_url
 
 
@@ -31,7 +34,7 @@ class ConfirmDialog(Dialog):
         Binding("right,down", "app.focus_next", "Next", show=False),
     ]
 
-    def __init__(self, title: str, message: str, buttons: list[tuple[str, str]], danger: bool = False):
+    def __init__(self, title: str, message: str | Text, buttons: list[tuple[str, str]], danger: bool = False):
         super().__init__()
         self.title_text = title
         self.message = message
@@ -239,6 +242,10 @@ class SettingsDialog(Dialog):
             yield Checkbox("Remember servers for autocomplete", self.current["remember_servers"], id="remember")
             yield Checkbox("Verify with sha256 by default", self.current["verify"], id="verify")
             yield Checkbox("Show hidden files", self.current["show_hidden"], id="hidden")
+            found = [n for n in DEFAULT_EDITORS if shutil.which(n)]
+            yield Label("Editor (F2), empty for nano, else vim, else vi:")
+            yield Input(self.current["editor"], placeholder=f"auto: {found[0] if found else 'none found'}",
+                        id="editor")
             with Horizontal(classes="dialog-buttons"):
                 yield Button(Text("[ Clear history ]"), id="clear-history")
                 yield Button(Text("[ Forget servers ]"), id="clear-servers")
@@ -263,10 +270,14 @@ class SettingsDialog(Dialog):
             "remember_servers": self.query_one("#remember", Checkbox).value,
             "verify": self.query_one("#verify", Checkbox).value,
             "show_hidden": self.query_one("#hidden", Checkbox).value,
+            "editor": self.query_one("#editor", Input).value.strip(),
         }
 
     def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
         self.query_one("#history", Checkbox).focus()
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        self.dismiss(self._values())
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         bid = event.button.id
@@ -303,7 +314,7 @@ class JarUploadDialog(Dialog):
     def set_progress(self, sent: int, total: int) -> None:
         try:
             self.query_one(ProgressBar).update(total=total, progress=sent)
-            self.query_one("#jar-bytes", Static).update(f"{sent / 1e6:.1f} of {total / 1e6:.1f} MB")
+            self.query_one("#jar-bytes", Static).update(f"{human_size(sent)} of {human_size(total)}")
         except Exception:  # noqa: BLE001 - dialog already closed
             pass
 
@@ -312,6 +323,52 @@ class JarUploadDialog(Dialog):
 
     def action_cancel(self) -> None:
         self.on_cancel()
+
+
+class InfoDialog(Dialog):
+    """I: facts about a file or directory, as label/value rows. ``set_rows`` updates them
+    (the app fills in counts as they arrive); closing calls ``on_close``."""
+
+    def __init__(self, title: str, rows: list[tuple[str, str]], on_close=None):
+        super().__init__()
+        self.title_text = title
+        self.rows = rows
+        self.on_close = on_close
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="dialog info") as box:
+            box.border_title = f" {self.title_text} "
+            yield Static(self._render_rows(), id="info-rows", classes="dialog-message")
+            with Horizontal(classes="dialog-buttons"):
+                yield Button(Text("[ Close ]"), id="close", classes="default")
+
+    def on_mount(self) -> None:
+        self.query_one(Button).focus()
+
+    def _render_rows(self) -> Text:
+        w = max((len(k) for k, _ in self.rows), default=0) + 2
+        t = Text()
+        for i, (k, v) in enumerate(self.rows):
+            if i:
+                t.append("\n")
+            t.append(f"{k}:".ljust(w), style="bold")
+            t.append(v)
+        return t
+
+    def set_rows(self, rows: list[tuple[str, str]]) -> None:
+        self.rows = rows
+        try:
+            self.query_one("#info-rows", Static).update(self._render_rows())
+        except Exception:  # noqa: BLE001 - dialog already closed
+            pass
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.action_cancel()
+
+    def action_cancel(self) -> None:
+        if self.on_close:
+            self.on_close()
+        self.dismiss(None)
 
 
 class BookmarksDialog(Dialog):
@@ -402,26 +459,37 @@ class BookmarksDialog(Dialog):
 HELP_TEXT = """\
 [b]Function keys[/b]
   F1  this help
-  F2  edit the file; a remote file is fetched to /tmp, then sent back when the
-      editor closes if it changed
-  F3  lower the highlighted transfer's priority      F4  raise its priority
+  F2  edit the file in nano (else vim, else vi; change it in Settings). A remote
+      file is fetched to /tmp and sent back when the editor closes, if it changed.
+  F3  lower the highlighted transfer's priority (1-5)      F4  raise it
   F5  queue a copy to the other panel
   F6  queue a move (copy, then delete the source)
   F7  make directory      F8  delete      F9  connect to a server      F10  quit
 
 [b]Panels[/b]
-  Tab             switch panel (left = local, right = remote)
+  Tab, Shift+Tab  next / previous pane: local, remote, then the bottom pane
   Enter           open directory          Backspace   parent directory
-  Insert          mark / unmark and move down (Space too)
+  Home, End       first / last entry
+  Insert          mark / unmark and move down (Space too); the bottom border
+                  shows the number of dirs and files marked and their total size
   + - *           mark all files / unmark all / invert marks
+  /               search: typing narrows the list (*.txt style wildcards work);
+                  Enter keeps the filter, Esc clears it
   Shift+F6        rename          Ctrl+R   rescan       Ctrl+H   show dot files
   Ctrl+\\ Ctrl+B   bookmarks       Ctrl+D   disconnect
+  I               information: full path, number of files, total size (du -sh)
+
+[b]Mouse[/b]
+  Click a file or a pane to move there; click the F-key bar to run a key.
+  Double-click a directory to open it, a file to copy it to the other panel
+  (the queue starts), the disconnected remote panel to connect. Wheel scrolls.
 
 [b]Bottom pane[/b]
   T  transfer queue        A  activity log (finished transfers)     S  settings
-  P  start / stop the queue
-  In the queue:  Delete  remove job     R  retry a failed or stopped job
-                 C  clear finished jobs
+  P  start / stop the queue          Home, End, / (search) work here too
+  In the queue:  1-5  priority: higher runs sooner (new jobs get 3). 5 pauses
+                      the running transfer and starts this one at once.
+                 Delete, F8  remove job    R  retry    C  clear finished jobs
 
 [b]Connecting[/b] (F9)
   fdt://me@hpc.example.org            browse over SFTP, transfer with FDT
@@ -436,7 +504,8 @@ HELP_TEXT = """\
 [b]FDT[/b]
   On connecting with fdt://, fdtui checks for fdt.jar on the server (default
   ~/.config/fdtui/fdt.jar) and copies its own over sftp if it is missing.
-  The server also needs Java. Each queued copy is handed to FDT, one at a time.
+  FDT needs Java 8+ on both sides: if either has none, fdtui shows the package
+  for that system and can install it. Each copy is handed to FDT, one at a time.
   FDT can't keep directory structure, so a directory is sent as one FDT run per
   sub-directory.
 

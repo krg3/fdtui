@@ -1,0 +1,71 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: fdtui
+Comment:
+ The binary package also contains fdt.jar from FDT 0.27.0, downloaded from
+ https://github.com/fast-data-transfer/fdt/releases/download/0.27.0/fdt.jar
+ (sha256 in debian/fdt.jar.sha256). fdt.jar bundles third-party libraries,
+ listed below. Where a licence is not given here it has not been checked;
+ see the library's own project.
+
+Files: *
+Copyright: 2026 krg3
+License: GPL-3
+
+Files: vendor/fdt.jar
+Copyright: California Institute of Technology and the FDT contributors
+License: Apache-2.0
+Comment:
+ Libraries bundled in fdt.jar, with versions from their Maven metadata:
+ .
+ Apache-2.0: Apache Commons Codec 1.11, Commons Compress 1.21, Commons IO 1.4,
+ Commons Lang 2.6, Commons Logging 1.2, Apache HttpClient 4.5.13 and
+ HttpCore 4.4.13, Apache Log4j 2.17.2, Google Guava r05, Gson 2.8.9,
+ jGlobus 2.2.0 (axisg, gram, gridftp, gss, io, jsse, myproxy, ssl-proxies),
+ VOMS API Java 3.0.1, EMI CANL 1.2.0.
+ .
+ MIT: SLF4J API 2.0.7, OSHI 6.4.2, Bouncy Castle.
+ .
+ Apache-2.0 or LGPL-2.1+: Java Native Access (JNA).
+ .
+ BSD-3-Clause: Ganymed SSH-2 for Java (Copyright 2005-2006 ETH Zurich,
+ Christian Plattner).
+ .
+ Not checked: J2SSH (com.sshtools), ApMon (Caltech), OpenTSDB Java client
+ 2.1.0, org.json 20170516, the Mozilla Public Suffix List, iharder Base64,
+ org.jdesktop and org.lirc classes.
+
+Files: debian/*
+Copyright: 2026 krg3
+License: GPL-3
+
+License: Apache-2.0
+ Licensed under the Apache License, Version 2.0 (the "License"); you may not
+ use this file except in compliance with the License. You may obtain a copy
+ of the License at
+ .
+     http://www.apache.org/licenses/LICENSE-2.0
+ .
+ Unless required by applicable law or agreed to in writing, software
+ distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+ WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+ License for the specific language governing permissions and limitations
+ under the License.
+ .
+ On Debian systems, the complete text of the Apache License 2.0 can be found
+ in /usr/share/common-licenses/Apache-2.0.
+
+License: GPL-3
+ This program is free software: you can redistribute it and/or modify it
+ under the terms of the GNU General Public License version 3 as published by
+ the Free Software Foundation.
+ .
+ This program is distributed in the hope that it will be useful, but WITHOUT
+ ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+ FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
+ details.
+ .
+ You should have received a copy of the GNU General Public License along with
+ this program. If not, see <https://www.gnu.org/licenses/>.
+ .
+ On Debian systems, the complete text of the GNU General Public License
+ version 3 can be found in /usr/share/common-licenses/GPL-3.

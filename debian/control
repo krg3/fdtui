@@ -1,0 +1,37 @@
+Source: fdtui
+Section: net
+Priority: optional
+Maintainer: krg3 <kyle.grablander@gmail.com>
+Build-Depends: debhelper-compat (= 13),
+               dh-sequence-python3,
+               pybuild-plugin-pyproject,
+               python3-all,
+               python3-setuptools,
+Standards-Version: 4.7.2
+Rules-Requires-Root: no
+
+Package: fdtui
+Architecture: all
+Depends: ${misc:Depends},
+         ${python3:Depends},
+         python3-textual (>= 8),
+         lftp,
+Recommends: openssh-client,
+            default-jre-headless | java8-runtime-headless,
+Suggests: sshpass,
+          nano,
+Description: two-panel file manager for fast transfers with FDT
+ fdtui is a terminal file manager in the style of Midnight Commander: local
+ files on the left, a remote server on the right, and a transfer queue below.
+ Remote browsing goes through lftp, so sftp, ftp, ftps, fish and http work.
+ .
+ With fdt:// URLs the server is browsed over SFTP and each queued copy is
+ handed to FDT (Fast Data Transfer), which moves data over several parallel
+ TCP streams. fdtui starts the FDT server on the remote host over ssh and can
+ copy fdt.jar there itself.
+ .
+ It also offers sha256 verification after copying, a transfer history,
+ bookmarks and colour themes.
+ .
+ This package includes fdt.jar 0.27.0 (Apache-2.0, with bundled libraries)
+ in /usr/share/fdtui. FDT needs a Java runtime, version 8 or newer.

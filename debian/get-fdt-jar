@@ -1,0 +1,33 @@
+#!/bin/sh
+# Put FDT 0.27.0's fdt.jar in vendor/ for the package, and check its sha256.
+#   sh debian/get-fdt-jar [path/to/fdt.jar]
+# With a path, that file is copied; otherwise it is downloaded from GitHub.
+set -e
+URL=https://github.com/fast-data-transfer/fdt/releases/download/0.27.0/fdt.jar
+JAR=vendor/fdt.jar
+SUMS=debian/fdt.jar.sha256
+
+if [ -n "$1" ]; then
+    mkdir -p vendor
+    cp "$1" "$JAR.part"
+    mv "$JAR.part" "$JAR"
+fi
+if [ -f "$JAR" ] && sha256sum --quiet -c "$SUMS" >/dev/null 2>&1; then
+    exit 0
+fi
+mkdir -p vendor
+echo "Downloading $URL"
+if command -v wget >/dev/null 2>&1; then
+    wget -q -O "$JAR.part" "$URL"
+elif command -v curl >/dev/null 2>&1; then
+    curl -fsSL -o "$JAR.part" "$URL"
+else
+    echo "get-fdt-jar: need wget or curl, or pass the path of a downloaded fdt.jar" >&2
+    exit 1
+fi
+mv "$JAR.part" "$JAR"
+if ! sha256sum --quiet -c "$SUMS"; then
+    echo "get-fdt-jar: $JAR does not match the checksum of FDT 0.27.0 in $SUMS" >&2
+    rm -f "$JAR"
+    exit 1
+fi

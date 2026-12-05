@@ -7,11 +7,11 @@ import asyncio
 import hashlib
 import os
 import posixpath
-import shlex
 import shutil
 import subprocess
 import tempfile
 
+from rich.text import Text
 from textual import work
 from textual.app import App, ComposeResult
 from textual.binding import Binding
@@ -25,14 +25,18 @@ from .config import (CONFIG_FILE, HISTORY_LOG, Bookmark, Config, load_config, re
 from .connection import Connection
 from .fs import join
 from .fs.local import LocalFS
+from .info import TreeInfo, fs_tree_info, local_tree_info, remote_tree_info_ssh
 from .jar import ensure_local_jar
-from .remote_setup import find_remote_jar, remote_has_java, upload_jar
+from .java_setup import (MIN_JAVA, JavaProbe, interactive_install_argv, plan_install, probe_local,
+                         probe_remote)
+from .remote_setup import find_remote_jar, upload_jar
 from .themes import DEFAULT_THEME, THEMES, css_variables, textual_theme
-from .transfer import COPY, DOWN, MOVE, UP, Job, State, TransferQueue
-from .ui.bottom import ActivityPane, FKeyBar, MessageLog, TransferPane, TransferTable
+from .transfer import COPY, DOWN, MOVE, UP, Job, State, TransferQueue, human_size
+from .ui.bottom import ActivityPane, FKeyBar, MessageLog, SearchRequested, TransferPane, TransferTable
 from .ui.dialogs import (BookmarksDialog, ConfirmDialog, ConnectDialog, CopyDialog, Dialog, HelpScreen,
-                         InputDialog, JarUploadDialog, SettingsDialog)
+                         InfoDialog, InputDialog, JarUploadDialog, SettingsDialog)
 from .ui.panel import UP_KEY, FilePanel
+from .ui.search import SearchBar
 from .urls import ConnInfo, URLError, parse_url
 from .verify import can_verify
 
@@ -77,11 +81,15 @@ class FdtuiApp(App):
     #bottom.activity-view #transfers-box { width: 3fr; }
     #transfers-box:focus-within { border-title-background: $fd-bar-bg; border-title-color: $fd-bar-fg; }
     #messages-box { width: 1fr; }
+    TransferPane, ActivityPane { overflow-x: hidden; }
+    SearchBar { background: $fd-input-bg; color: $fd-input-fg; }
+    SearchBar > .input--placeholder { color: $fd-dialog-dim; }
     MessageLog { background: $fd-panel-bg; scrollbar-background: $fd-panel-bg; scrollbar-color: $fd-scrollbar;
                  scrollbar-size-vertical: 1; }
 
     FKeyBar { height: 1; background: $fd-fkey-num-bg; }
     FKey { width: 1fr; height: 1; background: $fd-fkey-num-bg; }
+    FKey:hover { text-style: reverse; }
 
     /* dialogs */
     .dialog-screen { align: center middle; background: #000000 40%; }
@@ -96,6 +104,7 @@ class FdtuiApp(App):
     .dialog.connect { width: 76; }
     .dialog.help { width: 92; height: 36; }
     .dialog.settings { width: 60; }
+    .dialog.info { width: auto; min-width: 50; max-width: 90%; }
     .dialog.settings #theme-list { height: auto; max-height: 8; }
     .dialog.connect #servers { max-height: 8; margin-top: 0; }
     #bottom-switcher { height: 1fr; }
@@ -147,8 +156,8 @@ class FdtuiApp(App):
     BINDINGS = [
         Binding("f1", "help", "Help"),
         Binding("f2", "edit", "Edit"),
-        Binding("f3", "priority(1)", "Lower priority"),
-        Binding("f4", "priority(-1)", "Raise priority"),
+        Binding("f3", "priority(-1)", "Lower priority"),
+        Binding("f4", "priority(1)", "Raise priority"),
         Binding("f5", "copy", "Copy"),
         Binding("f6", "move", "Move"),
         Binding("f7", "mkdir", "Mkdir"),
@@ -156,6 +165,7 @@ class FdtuiApp(App):
         Binding("f9", "connect", "Connect"),
         Binding("f10,ctrl+q", "quit", "Quit", priority=True),
         Binding("f18", "rename", "Rename", show=False),  # Shift+F6
+        Binding("i,I", "info", "Information", show=False),
         Binding("a,A", "show_activity", "Activity", show=False),
         Binding("t,T", "show_transfers", "Transfers", show=False),
         Binding("s,S", "settings", "Settings", show=False),
@@ -163,7 +173,8 @@ class FdtuiApp(App):
         Binding("ctrl+r", "rescan", "Rescan", show=False),
         Binding("ctrl+h", "toggle_hidden", "Hidden", show=False),
         Binding("ctrl+d", "disconnect", "Disconnect", show=False),
-        Binding("tab", "switch_panel", "Switch", show=False, priority=True),
+        Binding("tab", "switch_panel(1)", "Next pane", show=False, priority=True),
+        Binding("shift+tab", "switch_panel(-1)", "Previous pane", show=False, priority=True),
         Binding("ctrl+backslash,ctrl+b", "bookmarks", "Bookmarks", show=False),
     ]
 
@@ -188,6 +199,8 @@ class FdtuiApp(App):
     def check_action(self, action: str, parameters: tuple) -> bool | None:
         # While a dialog is open, keys belong to it (letters, F-keys); only quitting stays global.
         own = {b.action.split("(")[0] for b in self.BINDINGS} - {"quit", "switch_panel"}  # type: ignore[union-attr]
+        if action in own and isinstance(self.focused, SearchBar):
+            return False
         if isinstance(self.screen, Dialog) and action in own:
             return False
         return True
@@ -225,6 +238,7 @@ class FdtuiApp(App):
                 with ContentSwitcher(initial="transfers", id="bottom-switcher"):
                     yield TransferPane(self.queue, id="transfers")
                     yield ActivityPane(self.activity, id="activity")
+                yield SearchBar(id="bottom-search")
             with Vertical(id="messages-box"):
                 yield MessageLog(id="messages")
         yield FKeyBar()
@@ -249,6 +263,11 @@ class FdtuiApp(App):
     def activity_pane(self) -> ActivityPane:
         return self.query_one("#activity", ActivityPane)
 
+    @property
+    def bottom_table(self) -> TransferPane | ActivityPane:
+        """The table shown in the bottom pane: the transfer queue or the activity log."""
+        return self.activity_pane if self._bottom_view() == "activity" else self.transfers
+
     def _bottom_view(self) -> str:
         return self.query_one("#bottom-switcher", ContentSwitcher).current or "transfers"
 
@@ -267,7 +286,7 @@ class FdtuiApp(App):
         self._update_bottom_title()
         for p in (self.left, self.right):
             p.show_hidden = self.cfg.show_hidden
-        self.left.attach(LocalFS())
+        self.left.attach(LocalFS(), sizer=self._local_dir_size)
         self.right.attach(None, "Not connected — press F9 to connect")
         await self.left.load(self.start_dir)
         self.left.focus_table()
@@ -348,20 +367,25 @@ class FdtuiApp(App):
     def action_help(self) -> None:
         self.push_screen(HelpScreen())
 
-    def action_switch_panel(self) -> None:
+    def action_switch_panel(self, step: int = 1) -> None:
+        """Tab / Shift+Tab: local panel → remote panel → bottom pane (queue or activity)."""
         if isinstance(self.screen, Dialog):
-            self.screen.focus_next()
+            (self.screen.focus_next if step > 0 else self.screen.focus_previous)()
             return
-        target = self.active_panel()
-        box = self.query_one("#transfers-box")
-        if self.focused is not None and box in self.focused.ancestors_with_self:
-            target.focus_table()
+        panes = [self.left, self.right, self.query_one("#transfers-box")]
+        focused = self.focused
+        here = next((i for i, w in enumerate(panes) if focused is not None and w in focused.ancestors_with_self),
+                    0 if self._last_panel == "left" else 1)
+        nxt = panes[(here + step) % len(panes)]
+        if isinstance(nxt, FilePanel):
+            nxt.focus_table()
         else:
-            self.other_panel(target).focus_table()
+            self.bottom_table.focus()
 
     def _show_bottom(self, view: str) -> None:
         if isinstance(self.screen, Dialog):
             return
+        self.query_one("#bottom-search", SearchBar).hide()
         self.query_one("#bottom-switcher", ContentSwitcher).current = view
         self.query_one("#bottom").set_class(view == "activity", "activity-view")
         self.call_after_refresh(self.messages.recolor)  # re-wrap messages to the new width
@@ -375,18 +399,59 @@ class FdtuiApp(App):
     def action_show_transfers(self) -> None:
         self._show_bottom("transfers")
 
+    def _highlighted_job(self) -> Job | None:
+        jid = self.transfers._current_id()
+        return next((j for j in self.queue.jobs if j.id == jid), None)
+
+    def set_job_priority(self, job: Job, priority: int) -> None:
+        note = self.queue.set_priority(job, priority)
+        if note:
+            self.log_msg("info", note)
+        self.transfers.sync()
+
     def action_priority(self, delta: int) -> None:
-        """F3/F4: move the job highlighted in the transfer queue later/earlier."""
-        t = self.transfers
-        if not self.queue.jobs or t.row_count == 0:
-            self.log_msg("info", "The transfer queue is empty")
-            return
-        job = self.queue.jobs[min(t.cursor_row, len(self.queue.jobs) - 1)]
-        if self.queue.move(job, delta):
-            t.sync()
-            t.move_cursor(row=self.queue.jobs.index(job), animate=False)
+        """F3/F4: lower/raise the priority (1-5) of the job highlighted in the transfer queue."""
         if self._bottom_view() != "transfers":
             self._show_bottom("transfers")
+        job = self._highlighted_job()
+        if job is None:
+            self.log_msg("info", "The transfer queue is empty")
+            return
+        self.set_job_priority(job, job.priority + delta)
+
+    # -- search in the bottom pane ("/" in the file panels is handled by FilePanel) --------
+
+    def on_search_requested(self, msg: SearchRequested) -> None:
+        bar = self.query_one("#bottom-search", SearchBar)
+        if msg.clear:
+            self._filter_bottom("")
+            bar.hide()
+        else:
+            bar.open(self.bottom_table.filter)
+
+    def _filter_bottom(self, text: str) -> None:
+        table = self.bottom_table
+        table.filter = text
+        if isinstance(table, TransferPane):
+            table._shown = []
+            table.sync()
+        else:
+            table.sync(force=True)
+        self._update_bottom_title()
+
+    def on_input_changed(self, event) -> None:
+        if getattr(event.input, "id", None) == "bottom-search":
+            event.stop()
+            self._filter_bottom(event.value)
+
+    def on_search_bar_closed(self, msg: SearchBar.Closed) -> None:
+        if msg.bar.id != "bottom-search":
+            return
+        msg.stop()
+        if msg.clear:
+            self._filter_bottom("")
+        msg.bar.hide()
+        self.bottom_table.focus()
 
     def action_toggle_hidden(self) -> None:
         for p in (self.left, self.right):
@@ -419,9 +484,8 @@ class FdtuiApp(App):
             if self.jar_task and not self.jar_task.done():
                 self.log_msg("info", "Waiting for the fdt.jar download to finish")
                 await self.jar_task
-            problem = self.cfg.check_fdt()
-            if problem:
-                self.log_msg("error", f"Can't use fdt://: {problem}")
+            if not self.cfg.fdt.jar_path.is_file():  # Java is checked (and offered) once connected
+                self.log_msg("error", f"Can't use fdt://: FDT jar not found at {self.cfg.fdt.jar_path}")
                 return
         if self.conn:
             await self._drop_connection()
@@ -439,7 +503,7 @@ class FdtuiApp(App):
             return
         self.conn = conn
         remember_server(self.cfg, info.display())
-        self.right.attach(conn.fs)
+        self.right.attach(conn.fs, sizer=lambda path: self._remote_dir_size(conn, path))
         await self.right.load(start)
         self.log_msg("ok", f"Connected to {info.display()}")
         self._update_titlebar()
@@ -472,9 +536,67 @@ class FdtuiApp(App):
                 if self.screen is dialog:
                     dialog.dismiss(None)
             self.log_msg("ok", f"Copied fdt.jar to the server ({target})")
-        if await remote_has_java(conn) is False:
-            self.log_msg("warn", f"'{self.cfg.fdt.remote_java}' was not found on the server; FDT needs Java there "
-                                 "(or set remote_java in fdtui.conf)")
+        await self._check_java(conn)
+
+    # -- Java (FDT needs it on both sides) ---------------------------------------------
+
+    async def _check_java(self, conn: Connection) -> None:
+        """Check Java here and on the server; offer to install it where it is missing or too old."""
+        local = await probe_local(self.cfg.fdt.java)
+        if not local.ok:
+            local = await self._offer_java_install(local, None) or local
+        remote = await probe_remote(conn.info, conn.cfg)
+        if remote is None:
+            self.log_msg("warn", "Could not check for Java on the server over ssh; FDT needs it there")
+        elif not remote.ok:
+            remote = await self._offer_java_install(remote, conn) or remote
+        if local.ok and remote and remote.ok:
+            self.log_msg("info", f"Java {local.major} here, Java {remote.major} on the server")
+
+    async def _offer_java_install(self, probe: JavaProbe, conn: Connection | None) -> JavaProbe | None:
+        """Show what is missing and how to install it; run the installer if asked.
+        Returns a fresh probe after installing, or None if nothing was installed."""
+        where = "This computer" if conn is None else f"The server ({conn.info.host})"
+        setting, java = ("java", self.cfg.fdt.java) if conn is None else ("remote_java", self.cfg.fdt.remote_java)
+        plan = plan_install(probe)
+        msg = Text()
+        msg.append(f"FDT needs Java {MIN_JAVA} or newer. {where} has {probe.problem}.\n\n")
+        msg.append("System:   ", style="bold").append(probe.platform + "\n")
+        msg.append("Package:  ", style="bold").append(plan.package + "\n")
+        if plan.command:
+            msg.append("Command:  ", style="bold").append(plan.command + "\n")
+        if plan.note:
+            msg.append("\n" + plan.note + "\n")
+        if java != "java":
+            msg.append(f"\nfdtui.conf sets {setting} = \"{java}\"; make sure it points to the Java you install.\n")
+        if plan.command:
+            msg.append("\nInstall runs the command in this terminal, so you can type a password if asked.")
+            buttons = [("install", "Install"), ("cancel", "Not now")]
+        else:
+            buttons = [("cancel", "OK")]
+        self.log_msg("warn", f"{where} has {probe.problem}; FDT needs Java {MIN_JAVA}+ ({plan.package})")
+        choice = await self.push_screen_wait(ConfirmDialog(f"Java missing: {where.lower()}", msg, buttons))
+        if choice != "install":
+            return None
+        try:
+            argv, env = interactive_install_argv(plan.command, conn.info if conn else None, self.cfg)
+            with self.suspend():
+                print(f"fdtui: installing {plan.package} on {where.lower()}\n  {plan.command}\n", flush=True)
+                rc = subprocess.run(argv, env={**os.environ, **env}).returncode
+                try:
+                    input(f"\n{'Finished' if rc == 0 else f'Failed (exit status {rc})'}. "
+                          "Press Enter to return to fdtui...")
+                except EOFError:
+                    pass
+        except Exception as e:  # noqa: BLE001 - SuspendNotSupported, sshpass missing, ...
+            self.log_msg("error", f"Could not run the installer: {e}")
+            return None
+        new = await probe_local(self.cfg.fdt.java) if conn is None else await probe_remote(conn.info, conn.cfg)
+        if new and new.ok:
+            self.log_msg("ok", f"Java {new.major} is now installed on {where.lower()}")
+        else:
+            self.log_msg("error", f"Java is still not usable on {where.lower()}: {new.problem if new else 'unknown'}")
+        return new
 
     async def _drop_connection(self) -> None:
         conn, self.conn = self.conn, None
@@ -536,14 +658,44 @@ class FdtuiApp(App):
         if not result:
             return
         choice, verify = result
-        for e in sel.entries:
-            self.queue.add(direction, join(sel.dir, e.name), dst.path, e.name, e.is_dir, e.size, self.conn,
-                           verify=verify, action=action)
+        self._add_jobs(src, dst, sel.dir, sel.entries, action, verify, start=choice == "start")
         src.marked.clear()
         src._render_rows(keep_cursor=True)
+
+    def _add_jobs(self, src: FilePanel, dst: FilePanel, src_dir: str, entries: list, action: str, verify: bool,
+                  start: bool) -> None:
+        assert self.conn is not None
+        direction = UP if src is self.left else DOWN
+        for e in entries:
+            self.queue.add(direction, join(src_dir, e.name), dst.path, e.name, e.is_dir, e.size, self.conn,
+                           verify=verify, action=action)
+        what = f'"{entries[0].name}"' if len(entries) == 1 else f"{len(entries)} items"
+        verb = "move" if action == MOVE else "copy"
         self.log_msg("info", f"Queued {what} to {verb} ({'↑ upload' if direction == UP else '↓ download'})")
-        if choice == "start" and self.queue.start():
+        if start and self.queue.start():
             self.log_msg("info", "Transfer queue started")
+
+    def on_file_panel_transfer_requested(self, msg: FilePanel.TransferRequested) -> None:
+        """Double click on a file: copy it to the other panel's directory and start the queue."""
+        src, dst = msg.panel, self.other_panel(msg.panel)
+        if not self.conn or dst.fs is None or src.fs is None or not dst.path:
+            self.log_msg("warn", "Not connected: press F9 (or double-click the remote panel) to connect first")
+            return
+        verify = self.cfg.verify and can_verify(self.conn.info)
+        self._add_jobs(src, dst, src.path, [msg.entry], COPY, verify, start=True)
+        self._show_bottom_quietly()
+
+    def _show_bottom_quietly(self) -> None:
+        """Show the transfer queue without taking focus from the panel."""
+        if self._bottom_view() != "transfers":
+            focused = self.focused
+            self._show_bottom("transfers")
+            if focused is not None:
+                focused.focus()
+
+    def on_file_panel_connect_requested(self, msg: FilePanel.ConnectRequested) -> None:
+        if not isinstance(self.screen, Dialog):
+            self.action_connect()
 
     @work
     async def action_rename(self) -> None:
@@ -618,7 +770,7 @@ class FdtuiApp(App):
             return
         current = {"theme": self.theme_name, "history": self.cfg.history,
                    "remember_servers": self.cfg.remember_servers, "verify": self.cfg.verify,
-                   "show_hidden": self.left.show_hidden}
+                   "show_hidden": self.left.show_hidden, "editor": self.cfg.editor}
         new = await self.push_screen_wait(SettingsDialog(list(self.cfg.themes), current))
         if not new:
             return
@@ -628,6 +780,9 @@ class FdtuiApp(App):
         self.cfg.remember_servers = new["remember_servers"]
         self.cfg.verify = new["verify"]
         self.cfg.show_hidden = new["show_hidden"]
+        self.cfg.editor = new["editor"]
+        if (cmd := self.cfg.editor_command()) and not shutil.which(cmd[0]):
+            self.log_msg("warn", f"Editor '{cmd[0]}' was not found on PATH")
         for p in (self.left, self.right):
             p.show_hidden = new["show_hidden"]
             p._render_rows(keep_cursor=True)
@@ -638,6 +793,7 @@ class FdtuiApp(App):
             set_conf_value("history", "enabled", new["history"], path)
             set_conf_value("servers", "remember", new["remember_servers"], path)
             set_conf_value("transfer", "verify", new["verify"], path)
+            set_conf_value("ui", "editor", new["editor"], path)
             self.log_msg("info", f"Settings saved to {path}")
         except OSError as e:
             self.log_msg("error", f"Could not save settings: {e}")
@@ -680,15 +836,6 @@ class FdtuiApp(App):
 
     # -- editing (F2) ---------------------------------------------------------------
 
-    def _editor(self) -> list[str] | None:
-        for var in ("VISUAL", "EDITOR"):
-            if os.environ.get(var):
-                return shlex.split(os.environ[var])
-        for name in ("nano", "vim", "vi", "mcedit"):
-            if shutil.which(name):
-                return [name]
-        return None
-
     def _run_editor(self, cmd: list[str], path: str) -> bool:
         """Hand the terminal to the editor until it exits. Returns False if that isn't possible."""
         try:
@@ -711,13 +858,16 @@ class FdtuiApp(App):
         if panel.fs is None or e is None or e.is_dir:
             self.log_msg("warn", "F2 edits a file: put the cursor on one")
             return
-        editor = self._editor()
+        editor = self.cfg.editor_command()
         if not editor:
-            self.log_msg("error", "No editor found: set $EDITOR")
+            self.log_msg("error", f"No editor found ({self.cfg.editor or 'nano, vim, vi'}): set one in Settings (S)")
+            return
+        if not shutil.which(editor[0]):
+            self.log_msg("error", f"Editor '{editor[0]}' was not found: change it in Settings (S)")
             return
         if e.size > 20 * 1024 * 1024:
             ok = await self.push_screen_wait(ConfirmDialog(
-                "Edit", f'"{e.name}" is {e.size // (1024 * 1024)} MB. Open it in {editor[0]} anyway?',
+                "Edit", f'"{e.name}" is {human_size(e.size)}. Open it in {editor[0]} anyway?',
                 [("yes", "Edit"), ("cancel", "Cancel")]))
             if ok != "yes":
                 return
@@ -748,6 +898,90 @@ class FdtuiApp(App):
         finally:
             if tmpdir:
                 shutil.rmtree(tmpdir, ignore_errors=True)
+
+    # -- information (I) --------------------------------------------------------------
+
+    @work(exclusive=True, group="info")
+    async def action_info(self) -> None:
+        """Name, full path, number of files and total size of the directory under the cursor
+        (or of the panel's directory on ".."); for a file, its details."""
+        if isinstance(self.screen, Dialog):
+            return
+        panel = self.active_panel()
+        if panel.fs is None or not panel.path:
+            return
+        remote = panel is self.right
+        name = panel.current_name()
+        e = panel.current_entry()
+        path = panel.path if name in (None, UP_KEY) else join(panel.path, name)
+        base = posixpath.basename(path.rstrip("/")) or "/"
+        rows = [("Name", base), ("Full path", path)]
+        if remote and self.conn:
+            rows.append(("Server", self.conn.label))
+        if e and not e.is_dir:
+            rows += [("Size", f"{human_size(e.size)} ({e.size:,} bytes)"), ("Modified", e.mtime)]
+            if e.perms:
+                rows.append(("Permissions", e.perms))
+            if e.is_link:
+                rows.append(("Link to", e.link_target or "?"))
+            self.push_screen(InfoDialog("File information", rows))
+            return
+
+        task: asyncio.Task | None = None
+        dialog = InfoDialog("Directory information", rows + [("Files", "counting…")],
+                            on_close=lambda: task and task.cancel())
+        self.push_screen(dialog)
+        conn = self.conn
+        if not remote:
+            coro = asyncio.to_thread(local_tree_info, path)
+        elif conn and conn.info.uses_ssh:
+            coro = self._remote_info(conn, path)
+        else:
+            coro = fs_tree_info(panel.fs, path)
+        task = asyncio.ensure_future(coro)
+        try:
+            t: TreeInfo = await task
+        except asyncio.CancelledError:
+            return
+        except Exception as ex:  # noqa: BLE001
+            dialog.set_rows(rows + [("Error", str(ex))])
+            return
+        rows += [("Files", f"{t.files:,}"), ("Directories", f"{t.dirs:,}")]
+        if t.links:
+            rows.append(("Symlinks", f"{t.links:,} (not followed)"))
+        rows.append(("Total size", f"{human_size(t.size)} ({t.size:,} bytes)"))
+        if t.disk is not None:
+            rows.append(("Disk usage", f"{human_size(t.disk)} (du -sh)"))
+        if t.errors:
+            rows.append(("Unreadable", f"{len(t.errors)}: {t.errors[0]}"))
+        dialog.set_rows(rows)
+
+    @staticmethod
+    async def _local_dir_size(path: str) -> int:
+        return (await asyncio.to_thread(local_tree_info, path)).size
+
+    async def _remote_dir_size(self, conn: Connection, path: str) -> int:
+        """Total bytes under a remote directory: counted on the server over ssh if possible, else lftp du."""
+        if conn.info.uses_ssh:
+            try:
+                return (await remote_tree_info_ssh(conn.info, conn.cfg, path)).size
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - no ssh: fall back to lftp
+                pass
+        size = await conn.fs.size(path)
+        if size is None:
+            raise OSError(f"can't get the size of {path}")
+        return size
+
+    async def _remote_info(self, conn: Connection, path: str) -> TreeInfo:
+        try:
+            return await remote_tree_info_ssh(conn.info, conn.cfg, path)
+        except asyncio.CancelledError:
+            raise
+        except Exception as ex:  # noqa: BLE001 - no ssh access: list through lftp instead
+            self.log_msg("info", f"Counting over ssh failed ({ex}); listing through lftp instead")
+            return await fs_tree_info(conn.fs, path)
 
     def _here(self) -> tuple[str | None, str]:
         """Location of the active panel for a bookmark: a local path or a URL, and a default name."""
@@ -808,9 +1042,11 @@ class FdtuiApp(App):
             self.queue.clear_finished()
         elif job and msg.action == "remove":
             if not self.queue.remove(job):
-                self.log_msg("warn", "Can't remove the running job; stop the queue first (F2)")
+                self.log_msg("warn", "Can't remove the running job; stop the queue first (P)")
         elif job and msg.action == "retry":
             self.queue.requeue(job)
+        elif job and msg.action == "priority":
+            self.set_job_priority(job, msg.value)
 
 
 def main() -> None:

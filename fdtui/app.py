@@ -31,7 +31,7 @@ from .java_setup import (MIN_JAVA, JavaProbe, interactive_install_argv, plan_ins
                          probe_remote)
 from .remote_setup import find_remote_jar, upload_jar
 from .themes import DEFAULT_THEME, THEMES, css_variables, textual_theme
-from .transfer import COPY, DOWN, MOVE, UP, Job, State, TransferQueue, human_size
+from .transfer import COPY, DOWN, MOVE, THREADS_MAX, THREADS_MIN, UP, Job, State, TransferQueue, human_size
 from .ui.bottom import ActivityPane, FKeyBar, MessageLog, SearchRequested, TransferPane, TransferTable
 from .ui.dialogs import (BookmarksDialog, ConfirmDialog, ConnectDialog, CopyDialog, Dialog, HelpScreen,
                          InfoDialog, InputDialog, JarUploadDialog, SettingsDialog)
@@ -164,6 +164,8 @@ class FdtuiApp(App):
         Binding("f8", "delete", "Delete"),
         Binding("f9", "connect", "Connect"),
         Binding("f10,ctrl+q", "quit", "Quit", priority=True),
+        Binding("f11", "threads(-1)", "Fewer sftp threads"),
+        Binding("f12", "threads(1)", "More sftp threads"),
         Binding("f18", "rename", "Rename", show=False),  # Shift+F6
         Binding("i,I", "info", "Information", show=False),
         Binding("a,A", "show_activity", "Activity", show=False),
@@ -185,6 +187,7 @@ class FdtuiApp(App):
         self.start_dir = start_dir or os.getcwd()
         self.conn: Connection | None = None
         self.queue = TransferQueue(self._queue_changed, self.log_msg, self._job_finished)
+        self.queue.sftp_threads = cfg.sftp_threads
         self.activity = ActivityLog(HISTORY_LOG, cfg.history)
         self._sync_pending = False
         self._last_panel = "left"
@@ -203,6 +206,8 @@ class FdtuiApp(App):
             return False
         if isinstance(self.screen, Dialog) and action in own:
             return False
+        if action == "threads" and not self.sftp_connected:
+            return False  # F11/F12 only mean something with sftp://
         return True
 
     def get_theme_variable_defaults(self) -> dict[str, str]:
@@ -304,10 +309,33 @@ class FdtuiApp(App):
         if self.start_url:
             self.do_connect(self.start_url)
 
+    @property
+    def sftp_connected(self) -> bool:
+        return self.conn is not None and self.conn.info.scheme == "sftp"
+
     def _update_titlebar(self) -> None:
         remote = self.conn.label if self.conn else "not connected"
-        mode = "  [FDT transfers]" if self.conn and self.conn.info.is_fdt else ""
+        mode = ""
+        if self.conn and self.conn.info.is_fdt:
+            mode = "  [FDT transfers]"
+        elif self.sftp_connected:
+            n = self.queue.sftp_threads
+            mode = f"  [sftp threads: {n}]"
         self.query_one("#titlebar", Static).update(f"fdtui {__version__}   Local ⇄ {remote}{mode}")
+        self.query_one(FKeyBar).show_sftp_keys(self.sftp_connected)
+
+    def action_threads(self, delta: int) -> None:
+        """F11/F12 (sftp:// only): connections per file for downloads, lftp pget -n."""
+        n = max(THREADS_MIN, min(THREADS_MAX, self.queue.sftp_threads + delta))
+        if n == self.queue.sftp_threads:
+            self.log_msg("info", f"sftp threads already at the {'minimum' if delta < 0 else 'maximum'} ({n})")
+            return
+        self.queue.sftp_threads = n
+        cur = self.queue.current
+        running = cur is not None and cur.method == "sftp" and cur.direction == DOWN
+        later = " (from the next job)" if running else ""
+        self.log_msg("info", f"sftp download threads: {n}{later}")
+        self._update_titlebar()
 
     # -- messages and queue updates -----------------------------------------
 

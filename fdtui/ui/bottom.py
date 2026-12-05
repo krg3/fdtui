@@ -324,11 +324,19 @@ class FKey(Static):
 class FKeyBar(Horizontal):
     KEYS = [(1, "Help", "help"), (2, "Edit", "edit"), (3, "PriDn", "priority(-1)"),
             (4, "PriUp", "priority(1)"), (5, "Copy", "copy"), (6, "Move", "move"),
-            (7, "Mkdir", "mkdir"), (8, "Delete", "delete"), (9, "Connect", "connect"), (10, "Quit", "quit")]
+            (7, "Mkdir", "mkdir"), (8, "Delete", "delete"), (9, "Connect", "connect"), (10, "Quit", "quit"),
+            (11, "Thrd-", "threads(-1)"), (12, "Thrd+", "threads(1)")]
+    SFTP_KEYS = (11, 12)  # shown only while connected with sftp://
 
     def compose(self):
         for num, label, action in self.KEYS:
-            yield FKey(num, label, action)
+            key = FKey(num, label, action)
+            key.display = num not in self.SFTP_KEYS
+            yield key
+
+    def show_sftp_keys(self, show: bool) -> None:
+        for num in self.SFTP_KEYS:
+            self.query_one(f"#fkey{num}", FKey).display = show
 
     def set_label(self, num: int, label: str) -> None:
         self.query_one(f"#fkey{num}", FKey).set_label(label)

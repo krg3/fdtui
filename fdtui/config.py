@@ -49,6 +49,9 @@ recent = []
 # server (sftp://, fish:// or fdt://) and sha256sum (or shasum) on it.
 # Can also be switched per copy in the F5 dialog.
 verify = false
+# Connections per file for sftp:// downloads (lftp pget -n), 1-16. Change it
+# while connected with F11 (fewer) and F12 (more).
+sftp_threads = 2
 
 [fdt]
 # Local Java and FDT jar used for the FDT client. If the jar is missing,
@@ -110,6 +113,7 @@ class Config:
     theme: str = DEFAULT_THEME
     editor: str = ""  # F2 editor command; empty = first of DEFAULT_EDITORS found
     verify: bool = False
+    sftp_threads: int = 2  # lftp pget -n for sftp:// downloads, 1-16
     history: bool = True
     remember_servers: bool = True
     servers: list[str] = field(default_factory=list)
@@ -148,6 +152,12 @@ def _pick(section: dict, key: str, default, kind):
     return value
 
 
+def _threads(n: int) -> int:
+    if not 1 <= n <= 16:
+        raise ValueError(f"config: 'sftp_threads' should be 1 to 16, got {n}")
+    return n
+
+
 def load_config(path: Path | None = None) -> Config:
     path = path or CONFIG_FILE
     data: dict = {}
@@ -181,6 +191,7 @@ def load_config(path: Path | None = None) -> Config:
         theme=theme,
         editor=_pick(ui, "editor", "", str).strip(),
         verify=_pick(data.get("transfer", {}), "verify", False, bool),
+        sftp_threads=_threads(_pick(data.get("transfer", {}), "sftp_threads", 2, int)),
         history=_pick(data.get("history", {}), "enabled", True, bool),
         remember_servers=_pick(data.get("servers", {}), "remember", True, bool),
         servers=[str(u) for u in _pick(data.get("servers", {}), "recent", [], list)],

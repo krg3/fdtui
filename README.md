@@ -56,8 +56,8 @@ INSTALL
 DEBIAN PACKAGE
 
   sudo apt install debhelper dh-python pybuild-plugin-pyproject python3-all python3-setuptools
-  dpkg-buildpackage -us -uc -b        # writes ../fdtui_0.1.0_all.deb
-  sudo apt install ../fdtui_0.1.0_all.deb
+  dpkg-buildpackage -us -uc -b        # writes ../fdtui_0.2.0_all.deb
+  sudo apt install ../fdtui_0.2.0_all.deb
 
 The package depends on Debian's python3-textual (8 or newer, as in Debian
 forky/sid) and lftp, and includes fdt.jar 0.27.0 in /usr/share/fdtui/. fdtui
@@ -88,6 +88,7 @@ KEYS
   F3  lower the highlighted transfer's priority (1-5)    F4  raise it
   F5  queue a copy to the other panel    F6  queue a move (delete the source after)
   F7  make directory    F8  delete    F9  connect    F10  quit
+  F11 fewer sftp threads    F12 more sftp threads    (only with sftp://)
 
   Tab, Shift+Tab   next / previous pane      Enter / Backspace   open dir / parent
   Insert           mark and move down (also Space)   + - *       mark all / none / invert
@@ -134,6 +135,18 @@ Priority 5 is urgent: it pauses the running transfer at once and starts the
 urgent job (starting the queue if it was stopped). The paused job goes back in
 the queue and continues afterwards. A job that is verifying, or deleting its
 source after a move, is not interrupted; the urgent job runs right after it.
+
+SFTP THREADS (F11, F12)
+
+While connected with sftp://, the title bar shows "[sftp threads: N]" and the
+function key bar gains F11 (fewer) and F12 (more). Downloads fetch each file
+over N connections at once with lftp's pget (pget -n N for a file, mirror
+--use-pget-n=N for a directory), which is often faster over long, high-latency
+links. N starts at 2 ([transfer] sftp_threads) and goes from 1 to 16. A change
+applies from the next job that starts; the one running keeps its count.
+Uploads always use one connection: lftp can't split an upload. The keys and the
+count are hidden for other protocols, including fdt://, where FDT's own streams
+setting applies.
 
 A move (F6) deletes the source only after the transfer succeeded. If you ticked
 "Verify", the source is deleted only after verification succeeds.
@@ -219,6 +232,7 @@ CONFIGURATION
 
   [transfer]
   verify = false              # default for the F5/F6 "Verify with sha256" box
+  sftp_threads = 2            # sftp:// download connections per file (1-16), F11/F12
 
   [fdt]
   java = "java"               # local java for the FDT client

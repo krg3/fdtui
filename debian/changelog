@@ -1,3 +1,19 @@
+fdtui (0.2.0) unstable; urgency=medium
+
+  * Transfer priorities 1-5 (keys 1-5 in the queue, F3/F4); priority 5
+    pauses the running transfer and starts at once.
+  * Tab and Shift+Tab move between the local, remote and bottom panes.
+  * Search with "/" in every pane; Home and End jump to the first and last
+    entry.
+  * Readout of marked directories and files with their total size;
+    directory sizes are worked out in the background.
+  * Mouse: click to move, click the function key bar, double-click to open
+    a directory or copy a file to the other panel.
+  * Directory information (I), IEC size units, editor setting (nano, vim,
+    vi), and an offer to install Java where it is missing.
+
+ -- krg3 <kyle.grablander@gmail.com>  Sat, 05 Dec 2026 17:37:09 +0700
+
 fdtui (0.1.0) unstable; urgency=medium
 
   * Initial package, including fdt.jar 0.27.0.

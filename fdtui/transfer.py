@@ -30,6 +30,7 @@ STALL_ATTEMPTS = 3  # FDT runs per batch when the client stalls (see run_fdt_job
 
 # Job priorities: higher runs sooner. URGENT pauses whatever is running and goes first.
 PRIORITY_MIN, PRIORITY_DEFAULT, PRIORITY_MAX = 1, 3, 5
+THREADS_MIN, THREADS_DEFAULT, THREADS_MAX = 1, 2, 16  # lftp pget -n for sftp:// downloads
 URGENT = PRIORITY_MAX
 
 
@@ -69,6 +70,7 @@ class Job:
     priority: int = PRIORITY_DEFAULT
     resume: bool = False  # a partial copy may exist (stopped or paused): continue it
     removing: bool = False  # deleting the source of a move: must not be interrupted
+    threads: int = 1  # pget connections per file (sftp:// downloads), set when the job starts
 
     @property
     def pending(self) -> bool:
@@ -116,6 +118,7 @@ class TransferQueue:
         self._task: asyncio.Task | None = None
         self._job_task: asyncio.Task | None = None
         self._preempt_for: Job | None = None  # set while pausing the current job for an urgent one
+        self.sftp_threads = THREADS_DEFAULT  # pget threads for sftp:// downloads (F11/F12)
 
     @property
     def running(self) -> bool:
@@ -253,7 +256,9 @@ class TransferQueue:
         job.started = time.monotonic()
         job.started_at, job.ended_at = datetime.now(), None
         arrow = "→" if job.direction == UP else "←"
-        self.log("info", f"#{job.id} {arrow} {job.name} via {job.method}")
+        job.threads = self.sftp_threads if job.method == "sftp" and job.direction == DOWN else 1
+        how = f" ({job.threads} threads)" if job.threads > 1 else ""
+        self.log("info", f"#{job.id} {arrow} {job.name} via {job.method}{how}")
         self.notify()
         try:
             if job.conn.closed:
@@ -394,14 +399,30 @@ async def run_fdt_job(job: Job, notify: Notify, log: fdt.LogFn) -> None:
 # -- lftp jobs (sftp://, ftp://, ...) ----------------------------------------------
 
 
-def _local_size(path: str) -> int:
-    if os.path.isfile(path):
-        return os.path.getsize(path)
+PGET_STATUS = ".lftp-pget-status"
+
+
+def _file_bytes(path: str, allocated: bool) -> int:
+    """Bytes written so far. pget writes its segments into one file at once, so the file has
+    its full length almost from the start; with fallocate off, the allocated blocks show how
+    much has really arrived."""
+    st = os.stat(path)
+    return min(st.st_size, st.st_blocks * 512) if allocated else st.st_size
+
+
+def _local_size(path: str, allocated: bool = False) -> int:
+    try:
+        if os.path.isfile(path):
+            return _file_bytes(path, allocated)
+    except OSError:
+        return 0
     total = 0
     for dirpath, _dirs, files in os.walk(path):
         for f in files:
+            if f.endswith(PGET_STATUS):
+                continue
             try:
-                total += os.path.getsize(os.path.join(dirpath, f))
+                total += _file_bytes(os.path.join(dirpath, f), allocated)
             except OSError:
                 pass
     return total
@@ -421,7 +442,17 @@ async def run_lftp_job(job: Job, notify: Notify, log: fdt.LogFn) -> None:
         job.size = sum(i.size for i in items)
     # After a stop or a pause, continue partial files instead of starting over.
     cont_mirror, cont_file = ("--continue ", "-c ") if job.resume else ("", "")
-    if job.direction == DOWN:
+    cmds = []
+    pget = job.direction == DOWN and job.threads > 1
+    if pget:
+        # Each file is fetched over job.threads connections. No preallocation, so the
+        # allocated size of the target shows the progress (see _file_bytes). Files under
+        # 32 MiB aren't split: their extra connections would often close before logging in,
+        # and OpenSSH 9.8+ (PerSourcePenalties) then refuses this client for 15 s or more.
+        cmds += ["set file:use-fallocate no", "set pget:min-chunk-size 16M"]
+        cmd = (f"mirror {cont_mirror}--use-pget-n={job.threads} {lq(job.src)} {lq(target)}" if job.is_dir
+               else f"pget -n {job.threads} {cont_file}{lq(job.src)} -o {lq(target)}")
+    elif job.direction == DOWN:
         cmd = (f"mirror {cont_mirror}{lq(job.src)} {lq(target)}" if job.is_dir
                else f"get {cont_file}{lq(job.src)} -o {lq(target)}")
     else:
@@ -433,7 +464,7 @@ async def run_lftp_job(job: Job, notify: Notify, log: fdt.LogFn) -> None:
 
     async def tick() -> None:
         if job.direction == DOWN:
-            done = await asyncio.to_thread(_local_size, target)
+            done = await asyncio.to_thread(_local_size, target, pget)
         else:
             done = await conn.fs.size(target) or 0
         now = time.monotonic()
@@ -445,7 +476,7 @@ async def run_lftp_job(job: Job, notify: Notify, log: fdt.LogFn) -> None:
 
     # Asking the server for a directory's size walks it, so poll trees less often.
     interval = 2.0 if job.is_dir and job.direction == UP else 0.5
-    await run_lftp_batch(conn.fs, [cmd], tick, interval)
+    await run_lftp_batch(conn.fs, [*cmds, cmd], tick, interval)
 
 
 # -- verification ---------------------------------------------------------------

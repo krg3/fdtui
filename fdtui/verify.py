@@ -66,7 +66,24 @@ def _hash_local(parent: str, rels: list[str]) -> dict[str, str]:
     return out
 
 
+# ssh errors worth another try: sshd drops new connections for a moment when many arrive at
+# once (MaxStartups) or penalises a busy client (PerSourcePenalties, 15 s at least).
+TRANSIENT_SSH = ("connection reset", "connection closed", "kex_exchange_identification", "broken pipe")
+SSH_ATTEMPTS = 5  # waits 2, 4, 8, 10 s between them
+
+
 async def _hash_remote(info: ConnInfo, cfg: Config, parent: str, rels: list[str]) -> dict[str, str]:
+    for attempt in range(1, SSH_ATTEMPTS + 1):
+        try:
+            return await _hash_remote_once(info, cfg, parent, rels)
+        except VerifyUnavailable as e:
+            if attempt == SSH_ATTEMPTS or not any(t in str(e).lower() for t in TRANSIENT_SSH):
+                raise
+            await asyncio.sleep(min(2 ** attempt, 10))
+    raise AssertionError("unreachable")
+
+
+async def _hash_remote_once(info: ConnInfo, cfg: Config, parent: str, rels: list[str]) -> dict[str, str]:
     if not can_verify(info):
         raise VerifyUnavailable(f"{info.scheme}:// has no shell access to run sha256sum")
     try:
@@ -78,7 +95,13 @@ async def _hash_remote(info: ConnInfo, cfg: Config, parent: str, rels: list[str]
         stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
         start_new_session=True, env={**os.environ, **env},
     )
-    out, err = await proc.communicate(("\n".join(rels) + "\n").encode())
+    try:
+        out, err = await proc.communicate(("\n".join(rels) + "\n").encode())
+    except asyncio.CancelledError:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+        raise
     text = out.decode(errors="replace")
     if proc.returncode == 4 or "FDTUI_NOSHA" in text:
         raise VerifyUnavailable("neither sha256sum nor shasum is installed on the server")

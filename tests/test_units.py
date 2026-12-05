@@ -451,3 +451,115 @@ def test_jar_path_falls_back_to_packaged_jar(tmp_path, monkeypatch):
     default.write_bytes(b"PK")
     assert cfg.jar_path == default  # the user's own copy wins
     assert FdtConfig(jar=str(tmp_path / "custom.jar")).jar_path == tmp_path / "custom.jar"
+
+
+@pytest.mark.parametrize("direction,is_dir,threads,resume,expect", [
+    ("down", False, 3, False, ["set file:use-fallocate no", "set pget:min-chunk-size 16M", 'pget -n 3 "/r/f" -o "/l/f"']),
+    ("down", False, 2, True, ["set file:use-fallocate no", "set pget:min-chunk-size 16M", 'pget -n 2 -c "/r/f" -o "/l/f"']),
+    ("down", True, 4, True, ["set file:use-fallocate no", "set pget:min-chunk-size 16M", 'mirror --continue --use-pget-n=4 "/r/f" "/l/f"']),
+    ("down", False, 1, False, ['get "/r/f" -o "/l/f"']),
+    ("up", False, 1, False, ['put "/r/f" -o "/l/f"']),
+])
+async def test_lftp_job_pget_commands(monkeypatch, direction, is_dir, threads, resume, expect):
+    import fdtui.transfer as t
+    from fdtui.transfer import Job
+
+    seen: list[list[str]] = []
+
+    async def fake_batch(session, commands, on_tick=None, interval=0.5):
+        seen.append(commands)
+
+    async def fake_walk(job):
+        return [WalkItem("f", False, 10)]
+
+    monkeypatch.setattr(t, "run_lftp_batch", fake_batch)
+    monkeypatch.setattr(t, "_walk", fake_walk)
+
+    class conn(_FakeConn):
+        fs = None
+
+    job = Job(1, direction, "f", "/r/f", "/l", is_dir, conn(), threads=threads, resume=resume)  # type: ignore[arg-type]
+    await t.run_lftp_job(job, lambda: None, lambda level, m: None)
+    assert seen == [expect]
+
+
+async def test_queue_sets_threads_for_sftp_downloads_only(monkeypatch):
+    import asyncio
+    import fdtui.transfer as t
+
+    used: dict[str, int] = {}
+
+    async def fake_job(job, notify, log):
+        used[job.name] = job.threads
+
+    monkeypatch.setattr(t, "run_lftp_job", fake_job)
+    q = TransferQueue(lambda: None, lambda level, m: None)
+    assert q.sftp_threads == 2
+    q.sftp_threads = 5
+
+    class ftp(_FakeConn):
+        class info:
+            is_fdt = False
+            scheme = "ftp"
+
+    q.add("down", "/r/a", "/l", "a", False, 1, conn=_FakeConn())  # type: ignore[arg-type]
+    q.add("up", "/l/b", "/r", "b", False, 1, conn=_FakeConn())  # type: ignore[arg-type]
+    q.add("down", "/r/c", "/l", "c", False, 1, conn=ftp())  # type: ignore[arg-type]
+    q.start()
+    for _ in range(50):
+        await asyncio.sleep(0.01)
+        if not q.running:
+            break
+    assert used == {"a": 5, "b": 1, "c": 1}
+
+
+def test_local_size_counts_allocated_blocks_for_pget(tmp_path):
+    from fdtui.transfer import _local_size
+
+    f = tmp_path / "sparse.bin"
+    with f.open("wb") as fh:
+        fh.seek(10 * 1024 * 1024 - 1)
+        fh.write(b"x")  # 10 MiB long, almost nothing written
+    (tmp_path / "sparse.bin.lftp-pget-status").write_text("size=1\n")
+    assert _local_size(str(f)) == 10 * 1024 * 1024
+    assert _local_size(str(f), allocated=True) < 1024 * 1024
+    assert _local_size(str(tmp_path), allocated=True) < 1024 * 1024  # status file not counted
+
+
+def test_sftp_threads_config(tmp_path):
+    p = tmp_path / "c.conf"
+    assert load_config(p).sftp_threads == 2
+    p.write_text("[transfer]\nsftp_threads = 6\n")
+    assert load_config(p).sftp_threads == 6
+    p.write_text("[transfer]\nsftp_threads = 0\n")
+    with pytest.raises(ValueError):
+        load_config(p)
+
+
+async def test_verify_retries_transient_ssh_errors(monkeypatch):
+    import fdtui.verify as v
+
+    calls = []
+
+    async def flaky(info, cfg, parent, rels):
+        calls.append(1)
+        if len(calls) < 2:
+            raise v.VerifyUnavailable("ssh failed: Connection reset by ::1 port 22")
+        return {"f": "abc"}
+
+    async def no_sleep(_):
+        return None
+
+    monkeypatch.setattr(v, "_hash_remote_once", flaky)
+    monkeypatch.setattr(v.asyncio, "sleep", no_sleep)
+    assert await v._hash_remote(None, None, "/", ["f"]) == {"f": "abc"} and len(calls) == 2
+
+    async def denied(info, cfg, parent, rels):
+        calls.append(1)
+        raise v.VerifyUnavailable("ssh failed: Permission denied (publickey)")
+
+    calls.clear()
+    monkeypatch.setattr(v, "_hash_remote_once", denied)
+    with pytest.raises(v.VerifyUnavailable):
+        await v._hash_remote(None, None, "/", ["f"])
+    assert len(calls) == 1  # not retried

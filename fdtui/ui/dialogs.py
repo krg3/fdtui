@@ -465,6 +465,8 @@ HELP_TEXT = """\
   F5  queue a copy to the other panel
   F6  queue a move (copy, then delete the source)
   F7  make directory      F8  delete      F9  connect to a server      F10  quit
+  F11 fewer / F12 more sftp threads (only with sftp://): connections per file
+      for downloads (lftp pget), shown in the title bar; 2 to start with
 
 [b]Panels[/b]
   Tab, Shift+Tab  next / previous pane: local, remote, then the bottom pane

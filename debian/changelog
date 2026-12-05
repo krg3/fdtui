@@ -1,3 +1,15 @@
+fdtui (0.3.0) unstable; urgency=medium
+
+  * sftp:// downloads use several connections per file (lftp pget),
+    2 by default ([transfer] sftp_threads). F11 and F12 lower and raise
+    the count, which is shown in the title bar; both appear only while
+    connected with sftp://.
+  * Files under 32 MiB are not split, to avoid OpenSSH's per-source
+    penalties for connections that close before logging in.
+  * sha256 verification retries ssh connections the server dropped.
+
+ -- krg3 <kyle.grablander@gmail.com>  Sat, 05 Dec 2026 21:43:11 +0700
+
 fdtui (0.2.0) unstable; urgency=medium
 
   * Transfer priorities 1-5 (keys 1-5 in the queue, F3/F4); priority 5

@@ -56,8 +56,8 @@ INSTALL
 DEBIAN PACKAGE
 
   sudo apt install debhelper dh-python pybuild-plugin-pyproject python3-all python3-setuptools
-  dpkg-buildpackage -us -uc -b        # writes ../fdtui_0.2.0_all.deb
-  sudo apt install ../fdtui_0.2.0_all.deb
+  dpkg-buildpackage -us -uc -b        # writes ../fdtui_0.3.0_all.deb
+  sudo apt install ../fdtui_0.3.0_all.deb
 
 The package depends on Debian's python3-textual (8 or newer, as in Debian
 forky/sid) and lftp, and includes fdt.jar 0.27.0 in /usr/share/fdtui/. fdtui

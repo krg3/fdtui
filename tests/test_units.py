@@ -171,3 +171,78 @@ def test_download_command_order(monkeypatch, tmp_path):
     monkeypatch.setattr(shutil, "which", lambda name: f"/usr/bin/{name}" if name in ("wget", "curl") else None)
     cmds = download_commands(Config(), "https://x/fdt.jar", tmp_path / "fdt.jar.part")
     assert [c[0] for c in cmds] == ["wget", "curl"]
+
+
+# -- activity log, settings writer, queue priority, remote jar path ------------------
+
+from datetime import datetime  # noqa: E402
+
+from fdtui.activity import Activity, ActivityLog  # noqa: E402
+from fdtui.config import remember_server, set_conf_value  # noqa: E402
+from fdtui.remote_setup import remote_jar_path  # noqa: E402
+from fdtui.transfer import TransferQueue  # noqa: E402
+
+
+def _act(**kw):
+    base = dict(start=datetime(2026, 12, 5, 10, 0, 0), end=datetime(2026, 12, 5, 10, 1, 40), direction="up",
+                action="copy", method="fdt", server="fdt://me@h", source="/data/a\tb.bin", destination="/in",
+                size=1000, verified="yes", result="ok")
+    base.update(kw)
+    return Activity(**base)
+
+
+def test_activity_line_round_trip():
+    a = _act(error="line1\nline2 \\ x")
+    b = Activity.from_line(a.to_line())
+    assert b == a and b.name == "a\tb.bin" and b.seconds == 100 and b.avg_rate == 10
+    assert _act(result="failed").avg_rate == 0
+    assert Activity.from_line("# header") is None and Activity.from_line("garbage") is None
+
+
+def test_activity_log_persistence(tmp_path):
+    f = tmp_path / "history.log"
+    log = ActivityLog(f, enabled=True)
+    log.add(_act())
+    log.add(_act(source="/x"))
+    assert f.read_text().startswith("# fdtui transfer history")
+    assert [a.source for a in ActivityLog(f, enabled=True).items] == ["/data/a\tb.bin", "/x"]
+    off = ActivityLog(tmp_path / "off.log", enabled=False)
+    off.add(_act())
+    assert len(off.items) == 1 and not (tmp_path / "off.log").exists()
+
+
+def test_set_conf_value_types(tmp_path):
+    conf = tmp_path / "fdtui.conf"
+    conf.write_text("# keep me\n[servers]\nremember = true\nrecent = []\n\n[fdt]\nport = 1\n")
+    set_conf_value("servers", "recent", ['fdt://a@b', 'sftp://"q"@c'], conf)
+    set_conf_value("history", "enabled", False, conf)
+    set_conf_value("fdt", "streams", 8, conf)
+    cfg = load_config(conf)
+    assert cfg.servers == ['fdt://a@b', 'sftp://"q"@c'] and cfg.history is False
+    assert cfg.fdt.streams == 8 and cfg.fdt.port == 1 and "# keep me" in conf.read_text()
+
+
+def test_remember_server(tmp_path):
+    conf = tmp_path / "fdtui.conf"
+    conf.write_text("")
+    cfg = load_config(conf)
+    for u in ["fdt://a@x", "sftp://b@y", "fdt://a@x"]:
+        remember_server(cfg, u)
+    assert load_config(conf).servers == ["fdt://a@x", "sftp://b@y"]
+    cfg.remember_servers = False
+    remember_server(cfg, "ftp://z")
+    assert load_config(conf).servers == ["fdt://a@x", "sftp://b@y"]
+
+
+def test_queue_priority():
+    q = TransferQueue(lambda: None, lambda l, m: None)
+    jobs = [q.add("up", f"/s/{n}", "/d", n, False, 1, conn=None) for n in "abc"]  # type: ignore[arg-type]
+    assert q.move(jobs[2], -1) and [j.name for j in q.jobs] == ["a", "c", "b"]
+    assert not q.move(jobs[0], -1)
+    assert q.move(jobs[0], 5) and [j.name for j in q.jobs] == ["c", "b", "a"]
+
+
+def test_remote_jar_path():
+    assert remote_jar_path("/home/me", ".config/fdtui/fdt.jar") == "/home/me/.config/fdtui/fdt.jar"
+    assert remote_jar_path("/home/me", "~/fdt.jar") == "/home/me/fdt.jar"
+    assert remote_jar_path("/home/me", "/opt/fdt.jar") == "/opt/fdt.jar"

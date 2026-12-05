@@ -74,6 +74,7 @@ class FdtuiApp(App):
         border-title-color: $fd-title-fg;
     }
     #transfers-box { width: 2fr; }
+    #bottom.activity-view #transfers-box { width: 3fr; }
     #transfers-box:focus-within { border-title-background: $fd-bar-bg; border-title-color: $fd-bar-fg; }
     #messages-box { width: 1fr; }
     MessageLog { background: $fd-panel-bg; scrollbar-background: $fd-panel-bg; scrollbar-color: $fd-scrollbar;
@@ -362,6 +363,8 @@ class FdtuiApp(App):
         if isinstance(self.screen, Dialog):
             return
         self.query_one("#bottom-switcher", ContentSwitcher).current = view
+        self.query_one("#bottom").set_class(view == "activity", "activity-view")
+        self.call_after_refresh(self.messages.recolor)  # re-wrap messages to the new width
         self._update_bottom_title()
         (self.activity_pane if view == "activity" else self.transfers).focus()
 

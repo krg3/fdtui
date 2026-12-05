@@ -160,3 +160,69 @@ async def test_jar_download(tmp_path):
     assert await ensure_local_jar(cfg, lambda l, m: msgs.append(m)), msgs
     assert (tmp_path / "cfg" / "fdt.jar").stat().st_size > 1_000_000
     assert not (tmp_path / "cfg" / "fdt.jar.part").exists()
+
+
+async def test_install_remote_jar(tmp_path):
+    from fdtui.remote_setup import find_remote_jar, upload_jar
+
+    cfg = make_cfg(0)
+    cfg.fdt.remote_jar = str(tmp_path / "rhome" / ".config" / "fdtui" / "fdt.jar")
+    conn = Connection(parse_url(f"fdt://{HOST}"), cfg, lambda l, m: None)
+    await conn.open()
+    try:
+        target, present = await find_remote_jar(conn)
+        assert not present and target == cfg.fdt.remote_jar
+        seen: list[tuple[int, int]] = []
+        await upload_jar(conn, target, lambda sent, total: seen.append((sent, total)))
+        assert filecmp.cmp(cfg.fdt.jar_path, target, shallow=False)
+        assert seen[-1][0] == seen[-1][1] == cfg.fdt.jar_path.stat().st_size
+        assert (await find_remote_jar(conn))[1]
+    finally:
+        await conn.close()
+
+
+@pytest.mark.parametrize("scheme,port", [("fdt", 54434), ("sftp", 0)])
+async def test_move_removes_source_only_after_verified_copy(tmp_path, scheme, port):
+    from fdtui.transfer import MOVE
+
+    make_tree(tmp_path / "local")
+    (tmp_path / "remote").mkdir()
+    (tmp_path / "back").mkdir()
+    conn = Connection(parse_url(f"{scheme}://{HOST}"), make_cfg(port), lambda l, m: None)
+    await conn.open()
+    try:
+        q = TransferQueue(lambda: None, lambda l, m: None)
+        up = q.add(UP, str(tmp_path / "local" / "tree"), str(tmp_path / "remote"), "tree", True, 0, conn,
+                   verify=True, action=MOVE)
+        await run_queue(q)
+        assert up.state == State.DONE and up.verified, up.error
+        assert not (tmp_path / "local" / "tree").exists()
+        assert (tmp_path / "remote" / "tree" / "a" / "b" / "two:colon.txt").read_text() == "two"
+        down = q.add(DOWN, str(tmp_path / "remote" / "tree"), str(tmp_path / "back"), "tree", True, 0, conn,
+                     verify=True, action=MOVE)
+        await run_queue(q)
+        assert down.state == State.DONE and down.verified, down.error
+        assert not (tmp_path / "remote" / "tree").exists()
+        assert (tmp_path / "back" / "tree" / "big.bin").stat().st_size == 3 * 1024 * 1024
+    finally:
+        await conn.close()
+
+
+async def test_sftp_upload_reports_progress(tmp_path):
+    src = tmp_path / "big.bin"
+    src.write_bytes(os.urandom(64 * 1024 * 1024))
+    (tmp_path / "remote").mkdir()
+    conn = Connection(parse_url(f"sftp://{HOST}"), make_cfg(0), lambda l, m: None)
+    await conn.open()
+    seen: list[float] = []
+    try:
+        q = TransferQueue(lambda: seen.append(q.jobs[0].cur_bytes) if q.jobs else None, lambda l, m: None)
+        job = q.add(UP, str(src), str(tmp_path / "remote"), "big.bin", False, src.stat().st_size, conn)
+        # Throttle so the upload takes a few seconds.
+        conn.fs.open_commands_orig = conn.fs.open_commands
+        conn.fs.open_commands = lambda: conn.fs.open_commands_orig() + ["set net:limit-rate 16M"]
+        await run_queue(q)
+        assert job.state == State.DONE, job.error
+        assert any(0 < b < job.size for b in seen), "no intermediate progress seen"
+    finally:
+        await conn.close()

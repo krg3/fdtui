@@ -288,10 +288,19 @@ class LftpSession:
             await self._exec(f"get {lq(remote)} -o {lq(local)}", timeout=600)
 
     async def put_file(self, local: str, remote: str) -> None:
-        """Upload via a temporary name, so the remote file is never left half-written."""
+        """Upload via a temporary name, so the remote file is never left half-written.
+
+        SFTP's rename won't replace an existing file, so the old one is removed
+        just before the rename.
+        """
         part = remote + ".fdtui-part"
         async with self._lock:
-            await self._exec(f"put {lq(local)} -o {lq(part)} && mv {lq(part)} {lq(remote)}", timeout=600)
+            await self._exec(f"put {lq(local)} -o {lq(part)}", timeout=600)
+            try:
+                await self._exec(f"rm -f {lq(remote)}")
+            except LftpError:
+                pass
+            await self._exec(f"mv {lq(part)} {lq(remote)}")
 
 
 async def run_lftp_batch(session: LftpSession, commands: list[str], on_tick=None, interval: float = 0.5) -> None:

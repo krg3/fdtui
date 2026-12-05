@@ -401,11 +401,12 @@ class BookmarksDialog(Dialog):
 
 HELP_TEXT = """\
 [b]Function keys[/b]
-  F1  this help                     F2  edit file (remote files are fetched to /tmp,
-                                        then sent back when the editor closes)
-  F3  lower priority of the highlighted transfer   F4  raise its priority
-  F5  queue a copy to the other panel              F6  queue a move (copy, then
-                                                       delete the source)
+  F1  this help
+  F2  edit the file; a remote file is fetched to /tmp, then sent back when the
+      editor closes if it changed
+  F3  lower the highlighted transfer's priority      F4  raise its priority
+  F5  queue a copy to the other panel
+  F6  queue a move (copy, then delete the source)
   F7  make directory      F8  delete      F9  connect to a server      F10  quit
 
 [b]Panels[/b]
@@ -419,7 +420,8 @@ HELP_TEXT = """\
 [b]Bottom pane[/b]
   T  transfer queue        A  activity log (finished transfers)     S  settings
   P  start / stop the queue
-  In the queue:  Delete remove job,  R retry a failed or stopped job,  C clear done jobs
+  In the queue:  Delete  remove job     R  retry a failed or stopped job
+                 C  clear finished jobs
 
 [b]Connecting[/b] (F9)
   fdt://me@hpc.example.org            browse over SFTP, transfer with FDT

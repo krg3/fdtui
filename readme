@@ -1,8 +1,8 @@
 fdtui is a terminal based file transfer wrapper for the high performance protocol FDT.
 
 It is a two-panel file manager in the style of Midnight Commander: local files
-on the left, remote files on the right, and the transfer queue and messages at
-the bottom. Remote browsing goes through lftp, so any protocol lftp supports
+on the left, remote files on the right, and at the bottom the transfer queue
+(or the activity log of past transfers) next to the messages. Remote browsing goes through lftp, so any protocol lftp supports
 works. For fdt:// connections the remote side is browsed over SFTP, and each
 queued copy is handed to FDT (https://github.com/fast-data-transfer/fdt).
 
@@ -16,7 +16,10 @@ REQUIREMENTS
 fdtui looks for fdt.jar at ~/.config/fdtui/fdt.jar. If it isn't there, fdtui
 downloads it at start-up (with lftp, wget or curl) from
 https://github.com/fast-data-transfer/fdt/releases/download/0.27.0/fdt.jar
-The server needs its own copy, by default at ~/.config/fdtui/fdt.jar.
+The server needs its own copy, by default at ~/.config/fdtui/fdt.jar there too.
+When you connect with fdt://, fdtui checks for it and, if it is missing,
+copies the local jar over sftp, with a progress bar. It also warns if the
+server has no Java.
 
 
 INSTALL
@@ -38,28 +41,65 @@ CONNECTING (F9)
 Leave the password empty to use ssh keys or the ssh agent. Password login with
 fdt:// also needs `sshpass`, because fdtui starts the remote FDT server with ssh.
 
+Servers you connect to are remembered (without passwords) in fdtui.conf, under
+[servers] recent. The Connect dialog lists the ones matching what you type:
+press Down to move into the list and Enter to connect. Right arrow accepts the
+inline suggestion. Turn this off, or forget the list, in Settings (S).
+
 
 KEYS
 
+  F1  help (keys, URL examples)          F2  edit the file under the cursor
+  F3  lower the highlighted transfer's priority    F4  raise its priority
+  F5  queue a copy to the other panel    F6  queue a move (delete the source after)
+  F7  make directory    F8  delete    F9  connect    F10  quit
+
   Tab              switch panel              Enter / Backspace   open dir / parent
-  Insert, Space    mark file                 + - *               mark all / none / invert
-  Ctrl+R, F3       rescan                    Ctrl+H              show dot files
-  Ctrl+T           focus the transfer queue (Delete removes, R retries, C clears done)
-  Ctrl+\, Ctrl+B   bookmarks                 Ctrl+P              choose color theme
+  Insert           mark and move down (also Space)   + - *       mark all / none / invert
+  T                transfer queue            A                   activity log
+  S                settings                  P                   start / stop the queue
+  Shift+F6         rename                    Ctrl+R              rescan
+  Ctrl+\, Ctrl+B   bookmarks                 Ctrl+D              disconnect
+  Ctrl+H           show dot files
+  In the queue:    Delete removes a job, R retries a failed one, C clears done ones
 
-  F1 Help  F2 Start/stop queue  F4 Disconnect  F5 Copy (queue)  F6 Rename/move
-  F7 Mkdir  F8 Delete  F9 Connect  F10 Quit
+F5 and F6 queue the marked files (or the one under the cursor) for transfer to
+the other panel's directory. P starts the queue, which runs one job at a time,
+in queue order (F3/F4 reorder it). Stopping the queue aborts the running job.
+Directories it had already finished are skipped when the job runs again.
 
-F5 queues the marked files (or the one under the cursor) for copying to the
-other panel's directory. F2 starts the queue, which runs one job at a time.
-Stopping the queue aborts the running job. Directories it had already
-finished are skipped when the job runs again.
+A move (F6) deletes the source only after the transfer succeeded. If you ticked
+"Verify", the source is deleted only after verification succeeds.
 
-The F5 dialog has a "Verify with sha256" box (default: [transfer] verify).
+F2 opens the file in $VISUAL, $EDITOR, or else nano/vim/vi. A remote file is
+fetched into a temporary directory under /tmp. When the editor exits, the file
+is sent back if it changed.
+
+The F5/F6 dialog has a "Verify with sha256" box (default: [transfer] verify).
 After each copy, every file is hashed on both sides: locally with Python's
 hashlib, and on the server with sha256sum (or `shasum -a 256`) over ssh. A
 mismatch or missing file fails the job and is listed in Messages. This works
 for sftp://, fish:// and fdt://, but not ftp:// or http://, which give no shell.
+
+
+ACTIVITY LOG AND HISTORY
+
+A shows the activity log in place of the transfer queue (T goes back). Each
+finished job has one line: name, size, start and end time, duration, average
+rate (whole job, start-up included), whether it was verified, and the result.
+
+With history on (the default; switch it in Settings), the log is also written
+to ~/.config/fdtui/history.log and reloaded at start-up. The file is
+tab-separated, one transfer per line:
+  start end seconds direction action method server source destination bytes verified result error
+"Clear history" in Settings deletes the file.
+
+
+SETTINGS (S)
+
+Theme (previewed as you move through the list), transfer history on/off,
+remembering servers on/off, verification on by default, and dot files. Save
+writes them to fdtui.conf, keeping the rest of the file as it is.
 
 
 BOOKMARKS
@@ -73,9 +113,9 @@ as name<TAB>location, in ~/.config/fdtui/bookmarks.
 
 THEMES
 
-dark-blue (default, classic MC), burnt-orange, solarized and dracula. Ctrl+P
-previews themes as you move through the list; Enter keeps one and saves it to
-fdtui.conf. You can also define your own theme there, based on a built-in one:
+dark-blue (default, classic MC), burnt-orange, solarized and dracula, chosen in
+Settings (S). You can also define your own theme in fdtui.conf, based on a
+built-in one:
 
   [themes.mine]
   base = "dracula"
@@ -92,8 +132,15 @@ CONFIGURATION
   theme = "dark-blue"
   show_hidden = false
 
+  [history]
+  enabled = true              # keep history.log
+
+  [servers]
+  remember = true             # remember servers for autocomplete
+  recent = []                 # filled in by fdtui
+
   [transfer]
-  verify = false              # default for the F5 "Verify with sha256" box
+  verify = false              # default for the F5/F6 "Verify with sha256" box
 
   [fdt]
   java = "java"               # local java for the FDT client
@@ -131,7 +178,7 @@ HOW FDT TRANSFERS WORK
 * After an aborted session, a standalone FDT server sometimes can't open a
   new transfer port, and the next client hangs. fdtui restarts the remote
   server after a stop or failure. If a client goes 60 s without a progress
-  line, fdtui kills it, restarts the server and retries once.
+  line, fdtui kills it, restarts the server and retries (up to 3 runs in all).
 
 
 LAYOUT
@@ -144,6 +191,8 @@ LAYOUT
   fdtui/transfer.py     transfer queue; FDT jobs and lftp jobs
   fdtui/verify.py       sha256 verification (local hashlib, remote sha256sum over ssh)
   fdtui/jar.py          downloading fdt.jar
+  fdtui/remote_setup.py checking for / copying fdt.jar to a server, Java check
+  fdtui/activity.py     activity log and history.log
   fdtui/themes.py       color palettes
   fdtui/connection.py   one server connection (lftp session + FDT server)
 

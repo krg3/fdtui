@@ -151,12 +151,13 @@ def fmt_duration(seconds: float) -> str:
 class ActivityPane(DataTable):
     """History of finished transfers, newest first."""
 
-    COLUMNS = [("dir", "", 1), ("name", "Name", None), ("size", "Size", 7), ("start", "Started", 14),
-               ("end", "Ended", 14), ("dur", "Took", 6), ("rate", "Avg rate", 9), ("verified", "Verified", 8),
-               ("result", "Result", 7)]
+    # No cell padding (to fit more in); widths include one column of spacing.
+    COLUMNS = [("dir", "", 2), ("name", "Name", None), ("size", "Size", 8), ("start", " Started", 12),
+               ("end", " Ended", 12), ("dur", "   Took", 7), ("rate", "  Avg rate", 10),
+               ("verified", " Verified", 9), ("result", " Result", 8)]
 
     def __init__(self, log: ActivityLog, **kw):
-        super().__init__(cursor_type="row", show_row_labels=False, **kw)
+        super().__init__(cursor_type="row", show_row_labels=False, cell_padding=0, **kw)
         self.activity = log
         self._count = -1
 
@@ -186,12 +187,12 @@ class ActivityPane(DataTable):
             arrow,
             Text(name, style=p.panel_fg, no_wrap=True, overflow="ellipsis"),
             Text(human_size(a.size), justify="right"),
-            a.start.strftime("%y-%m-%d %H:%M"),
-            a.end.strftime("%y-%m-%d %H:%M"),
+            " " + a.start.strftime("%m-%d %H:%M"),
+            " " + a.end.strftime("%m-%d %H:%M"),
             Text(fmt_duration(a.seconds), justify="right"),
             Text(human_rate(a.avg_rate), justify="right"),
-            Text(verified[0], style=verified[1]),
-            Text(result[0], style=result[1]),
+            Text(" " + verified[0], style=verified[1]),
+            Text(" " + result[0], style=result[1]),
         ]
 
     def sync(self, force: bool = False) -> None:

@@ -26,6 +26,9 @@ COPY = "copy"
 MOVE = "move"  # copy, then delete the source once the copy (and any verification) succeeded
 
 
+STALL_ATTEMPTS = 3  # FDT runs per batch when the client stalls (see run_fdt_job)
+
+
 class State(str, Enum):
     QUEUED = "Queued"
     RUNNING = "Running"
@@ -273,7 +276,7 @@ async def run_fdt_job(job: Job, notify: Notify, log: fdt.LogFn) -> None:
             job.rate = p.rate_bps
             notify()
 
-        for attempt in (1, 2):
+        for attempt in range(1, STALL_ATTEMPTS + 1):
             try:
                 await conn.fdt_server.start()
                 await fdt.run_client(conn.cfg, conn.info.host, batch, job.direction == DOWN, log, on_progress)
@@ -281,9 +284,11 @@ async def run_fdt_job(job: Job, notify: Notify, log: fdt.LogFn) -> None:
             except fdt.FdtStalled as e:
                 # FDT 0.27's standalone server sometimes can't open a transfer
                 # port ("Address already in use"), most reliably after an aborted
-                # session, and the client then hangs. Restart it and retry once.
+                # session, and the client then hangs. The port is picked at random
+                # from port..port+100, so it can strike twice in a row: restart the
+                # server and retry, a few times.
                 await conn.fdt_server.stop()
-                if attempt == 2:
+                if attempt == STALL_ATTEMPTS:
                     raise
                 log("warn", f"#{job.id} {e}; restarting the remote FDT server and retrying")
                 job.cur_bytes = 0

@@ -330,23 +330,55 @@ async def _walk(job: Job) -> list[WalkItem]:
     return items
 
 
+def _arrived(batch: fdt.Batch, since: float) -> tuple[int, int]:
+    """Files of a download batch that are complete on local disk: (count, bytes).
+
+    FDT writes each file under its base name in the batch's destination directory.
+    A file counts once it has its full size and was written after ``since`` (by
+    ctime, which a copy can't set), so older files of the same name don't count.
+    """
+    n = got = 0
+    for src, size in zip(batch.sources, batch.sizes):
+        try:
+            st = os.stat(os.path.join(batch.dest_dir, posixpath.basename(src)))
+        except OSError:
+            continue
+        if st.st_size == size and st.st_ctime >= since:
+            n += 1
+            got += size
+    return n, got
+
+
 async def run_fdt_job(job: Job, notify: Notify, log: fdt.LogFn) -> None:
     conn = job.conn
     assert conn.fdt_server
+
+    def phase(text: str) -> None:
+        job.detail = text
+        notify()
+
+    phase("starting FDT server")
     await conn.fdt_server.start()
 
+    if job.is_dir:
+        phase("listing files")
     items = await _walk(job)
+    skipped = job.detail if job.detail.startswith("skipped") else ""
     job.files = [i.rel for i in items if not i.is_dir]
     src_parent = posixpath.dirname(job.src.rstrip("/")) or "/"
     batches, dirs = fdt.plan_batches(items, src_parent, job.dest_dir)
     job.size = sum(b.size for b in batches)
-    if job.detail:
-        log("warn", f"#{job.id} {job.detail}")
+    if skipped:
+        log("warn", f"#{job.id} {skipped}")
+    if job.is_dir:
+        runs = f", {len(batches)} directories (one FDT run each)" if len(batches) > 1 else ""
+        log("info", f"#{job.id} {job.name}: {len(job.files)} file(s), {human_size(job.size)}{runs}")
 
     # FDT creates directories that receive files; create the empty ones ourselves.
     with_files = {b.dest_dir for b in batches}
     empty = [d for d in dirs if d not in with_files]
     if empty:
+        phase("creating directories")
         if job.direction == UP:
             for d in empty:
                 await conn.fs.mkdir(d)
@@ -356,42 +388,80 @@ async def run_fdt_job(job: Job, notify: Notify, log: fdt.LogFn) -> None:
 
     todo = [b for b in batches if b.key not in job.done_batches]
     job.done_bytes = sum(b.size for b in batches if b.key in job.done_batches)
+    n_files = len(job.files)
+    files_before = sum(len(b.sources) for b in batches if b.key in job.done_batches)
+    pull = job.direction == DOWN
     for n, batch in enumerate(todo, 1):
         job.cur_bytes = 0
-        job.detail = f"dir {n}/{len(todo)}" if len(todo) > 1 else ""
-        notify()
+        where = f"dir {n}/{len(todo)}, " if len(todo) > 1 else ""
+        arrived = [0, 0]  # files, bytes of this batch already on disk (downloads)
+        seen_progress = [False]
 
-        def on_progress(p: fdt.Progress, batch: fdt.Batch = batch) -> None:
-            # FDT reports every second: integrate the rate, and prefer its
-            # percentage once it starts reporting one (after 20 s).
-            est = batch.size * p.percent / 100 if p.percent is not None else job.cur_bytes + p.rate_bps
-            job.cur_bytes = min(float(batch.size), est)
-            job.rate = p.rate_bps
+        def show(where: str = where) -> None:
+            if not seen_progress[0] and not arrived[0]:
+                job.detail = f"{where}connecting"
+            elif pull and n_files > 1:
+                job.detail = f"{where}{files_before + arrived[0]}/{n_files} files"
+            else:
+                job.detail = where.rstrip(", ")
             notify()
 
-        for attempt in range(1, STALL_ATTEMPTS + 1):
-            try:
-                await conn.fdt_server.start()
-                await fdt.run_client(conn.cfg, conn.info.host, batch, job.direction == DOWN, log, on_progress)
-                break
-            except fdt.FdtStalled as e:
-                # FDT 0.27's standalone server sometimes can't open a transfer
-                # port ("Address already in use"), most reliably after an aborted
-                # session, and the client then hangs. The port is picked at random
-                # from port..port+100, so it can strike twice in a row: restart the
-                # server and retry, a few times.
-                await conn.fdt_server.stop()
-                if attempt == STALL_ATTEMPTS:
+        show()
+
+        def on_progress(p: fdt.Progress, batch: fdt.Batch = batch) -> None:
+            # FDT reports every second, with a percentage only after 20 s. Until then,
+            # integrate the rate; for downloads, the files on disk are a better guide
+            # (the integrated rate runs ahead of them), so rely on those instead.
+            seen_progress[0] = True
+            if p.percent is not None:
+                est = batch.size * p.percent / 100
+            else:
+                est = arrived[1] if pull else job.cur_bytes + p.rate_bps
+            job.cur_bytes = min(float(batch.size), max(est, arrived[1]))
+            job.rate = p.rate_bps
+            show()
+
+        async def watch(batch: fdt.Batch = batch, since: float = time.time() - 1) -> None:
+            # Count finished files on local disk; stat-ing thousands each second is
+            # cheap, but space the polls out for very large batches.
+            interval = max(1.0, len(batch.sources) / 5000)
+            while True:
+                await asyncio.sleep(interval)
+                arrived[0], arrived[1] = await asyncio.to_thread(_arrived, batch, since)
+                job.cur_bytes = min(float(batch.size), max(job.cur_bytes, arrived[1]))
+                show()
+
+        watcher = asyncio.create_task(watch()) if pull else None
+        try:
+            for attempt in range(1, STALL_ATTEMPTS + 1):
+                try:
+                    await conn.fdt_server.start()
+                    await fdt.run_client(conn.cfg, conn.info.host, batch, pull, log, on_progress)
+                    break
+                except fdt.FdtStalled as e:
+                    # FDT 0.27's standalone server sometimes can't open a transfer
+                    # port ("Address already in use"), most reliably after an aborted
+                    # session, and the client then hangs. The port is picked at random
+                    # from port..port+100, so it can strike twice in a row: restart the
+                    # server and retry, a few times.
+                    await conn.fdt_server.stop()
+                    if attempt == STALL_ATTEMPTS:
+                        raise
+                    log("warn", f"#{job.id} {e}; restarting the remote FDT server and retrying")
+                    job.cur_bytes = 0
+                    seen_progress[0] = False
+                    show()
+                except BaseException:
+                    # Stopped by the user, or failed: start from a clean server next time.
+                    await conn.fdt_server.stop()
                     raise
-                log("warn", f"#{job.id} {e}; restarting the remote FDT server and retrying")
-                job.cur_bytes = 0
-            except BaseException:
-                # Stopped by the user, or failed: start from a clean server next time.
-                await conn.fdt_server.stop()
-                raise
+        finally:
+            if watcher:
+                watcher.cancel()
         job.done_batches.add(batch.key)
         job.done_bytes += batch.size
         job.cur_bytes = 0
+        files_before += len(batch.sources)
         notify()
     job.detail = ""
 

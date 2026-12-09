@@ -563,3 +563,81 @@ async def test_verify_retries_transient_ssh_errors(monkeypatch):
     with pytest.raises(v.VerifyUnavailable):
         await v._hash_remote(None, None, "/", ["f"])
     assert len(calls) == 1  # not retried
+
+
+def test_arrived_counts_complete_new_files(tmp_path):
+    import time as _time
+    from fdtui.transfer import _arrived
+
+    since = _time.time() - 1
+    (tmp_path / "a").write_bytes(b"x" * 5)
+    (tmp_path / "b").write_bytes(b"x" * 2)  # still being written
+    batch = Batch(str(tmp_path), ["/r/a", "/r/b", "/r/c"], 15, sizes=[5, 5, 5])
+    assert _arrived(batch, since) == (1, 5)
+    assert _arrived(batch, _time.time() + 10) == (0, 0)  # older than the batch: not counted
+
+
+async def test_fdt_download_shows_phases_and_file_count(tmp_path, monkeypatch):
+    import asyncio
+    import fdtui.transfer as t
+    from fdtui.transfer import Job
+
+    seen: list[str] = []
+    dest = tmp_path / "dst"
+    dest.mkdir()
+
+    class server:
+        async def start(self):
+            pass
+
+        async def stop(self):
+            pass
+
+    class conn(_FakeConn):
+        fdt_server = server()
+        cfg = None
+
+        class info:
+            is_fdt = True
+            host = "h"
+
+    async def fake_walk(job):
+        return [WalkItem("many", True, 0)] + [WalkItem(f"many/f{i}", False, 3) for i in range(4)]
+
+    async def fake_client(cfg, host, batch, pull, log, on_progress):
+        assert pull and batch.sizes == [3, 3, 3, 3]
+        await asyncio.sleep(0.05)
+        for i in range(4):
+            (dest / "many" / f"f{i}").write_bytes(b"abc")
+            if i == 1:
+                await asyncio.sleep(1.3)  # let the watcher see 2 of 4
+
+    monkeypatch.setattr(t, "_walk", fake_walk)
+    monkeypatch.setattr(t.fdt, "run_client", fake_client)
+    (dest / "many").mkdir()
+    job = Job(1, "down", "many", "/r/many", str(dest), True, conn())  # type: ignore[arg-type]
+    logs: list[str] = []
+    await t.run_fdt_job(job, lambda: seen.append(job.detail), lambda level, m: logs.append(m))
+    assert "starting FDT server" in seen and "listing files" in seen and "connecting" in seen
+    assert "2/4 files" in seen
+    assert any("4 file(s), 12 B" in m for m in logs)
+    assert job.detail == "" and job.done_bytes == 12
+
+
+async def test_copy_dialog_enter_queues_and_starts():
+    from textual.app import App
+    from fdtui.ui.dialogs import CopyDialog
+
+    class A(App):
+        result = None
+
+        def on_mount(self):
+            self.push_screen(CopyDialog("msg", verify=False, can_verify=True),
+                             lambda r: setattr(self, "result", r))
+
+    app = A()
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+    assert app.result == ("start", False)

@@ -702,6 +702,8 @@ class FdtuiApp(App):
         self.log_msg("info", f"Queued {what} to {verb} ({'↑ upload' if direction == UP else '↓ download'})")
         if start and self.queue.start():
             self.log_msg("info", "Transfer queue started")
+        elif not self.queue.running:
+            self.log_msg("warn", "The queue is stopped: press P to start it")
 
     def on_file_panel_transfer_requested(self, msg: FilePanel.TransferRequested) -> None:
         """Double click on a file: copy it to the other panel's directory and start the queue."""

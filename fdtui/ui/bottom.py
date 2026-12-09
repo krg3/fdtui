@@ -110,7 +110,7 @@ class TransferPane(TransferTable):
     """Shows the jobs of a TransferQueue."""
 
     COLUMNS = [("id", "#", 3), ("pri", "P", 1), ("dir", "", 1), ("name", "Name", None), ("size", "Size", 8),
-               ("progress", "Progress", 13), ("rate", "Rate", 10), ("state", "Status", 16)]
+               ("progress", "Progress", 13), ("rate", "Rate", 10), ("state", "Status", 24)]
 
     def __init__(self, queue: TransferQueue, **kw):
         super().__init__(cursor_type="row", show_row_labels=False, **kw)

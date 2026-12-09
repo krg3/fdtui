@@ -70,6 +70,7 @@ class Batch:
     sources: list[str]
     size: int
     key: str = field(default="")  # stable id, used to skip finished batches on resume
+    sizes: list[int] = field(default_factory=list)  # size of each source, in the same order
 
 
 def plan_batches(items: list[WalkItem], src_parent: str, dest_parent: str,
@@ -90,7 +91,8 @@ def plan_batches(items: list[WalkItem], src_parent: str, dest_parent: str,
     for rel_dir, files in by_dir.items():
         dest = posixpath.normpath(posixpath.join(dest_parent, rel_dir)) if rel_dir else dest_parent
         srcs = [src_parent.rstrip(src_sep) + src_sep + f.rel.replace("/", src_sep) for f in files]
-        batches.append(Batch(dest, srcs, sum(f.size for f in files), key=rel_dir or "."))
+        batches.append(Batch(dest, srcs, sum(f.size for f in files), key=rel_dir or ".",
+                             sizes=[f.size for f in files]))
     return batches, dirs
 
 

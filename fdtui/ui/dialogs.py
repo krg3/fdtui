@@ -207,12 +207,12 @@ class CopyDialog(Dialog):
                 label += f" ({self.why_not})"
             yield Checkbox(label, self.verify, id="verify", disabled=not self.can_verify)
             with Horizontal(classes="dialog-buttons"):
-                yield Button(Text("[ Queue ]"), id="queue", classes="default")
-                yield Button(Text("[ Queue & start ]"), id="start")
+                yield Button(Text("[ Queue & start ]"), id="start", classes="default")
+                yield Button(Text("[ Queue ]"), id="queue")
                 yield Button(Text("[ Cancel ]"), id="cancel")
 
     def on_mount(self) -> None:
-        self.query_one("#queue", Button).focus()
+        self.query_one("#start", Button).focus()
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == "cancel":

@@ -123,7 +123,9 @@ clears it. Changing directory clears it too. + (mark all) marks only what the
 filter shows.
 
 F5 and F6 queue the marked files (or the one under the cursor) for transfer to
-the other panel's directory. P starts the queue, which runs one job at a time.
+the other panel's directory. In the dialog, Enter picks "Queue & start"; choose
+"Queue" to line up several copies first, then press P to start the queue. The
+queue runs one job at a time.
 Stopping the queue aborts the running job; directories it had already finished
 are skipped, and partial files continued (sftp), when the job runs again.
 

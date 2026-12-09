@@ -70,6 +70,11 @@ class FdtuiApp(App):
     DataTable:focus > .datatable--header { background: $fd-panel-bg; background-tint: #000000 0%; }
     DataTable > .datatable--cursor { background: $fd-panel-bg; color: $fd-panel-fg; text-style: none; }
     DataTable:focus > .datatable--cursor { background: $fd-cursor-bg; color: $fd-cursor-fg; text-style: none; }
+    /* While typing in a pane's search bar, its list keeps showing the cursor. */
+    FilePanel:focus-within DataTable > .datatable--cursor,
+    #transfers-box:focus-within DataTable > .datatable--cursor {
+        background: $fd-cursor-bg; color: $fd-cursor-fg; text-style: none;
+    }
     DataTable > .datatable--hover { background: $fd-panel-bg; }
 
     #bottom { height: 12; }
@@ -155,6 +160,7 @@ class FdtuiApp(App):
 
     BINDINGS = [
         Binding("f1", "help", "Help"),
+        Binding("question_mark", "help", "Help", show=False),
         Binding("f2", "edit", "Edit"),
         Binding("f3", "priority(-1)", "Lower priority"),
         Binding("f4", "priority(1)", "Raise priority"),
@@ -203,12 +209,24 @@ class FdtuiApp(App):
         # While a dialog is open, keys belong to it (letters, F-keys); only quitting stays global.
         own = {b.action.split("(")[0] for b in self.BINDINGS} - {"quit", "switch_panel"}  # type: ignore[union-attr]
         if action in own and isinstance(self.focused, SearchBar):
-            return False
+            # Letter keys type into the search. In a file panel's search the F-keys and
+            # Ctrl keys still work (F5 copies what you marked while searching); in the
+            # bottom pane's they would act on a file panel instead, so they don't.
+            if self.focused.id == "bottom-search" or action in self._letter_actions:
+                return False
         if isinstance(self.screen, Dialog) and action in own:
             return False
         if action == "threads" and not self.sftp_connected:
             return False  # F11/F12 only mean something with sftp://
         return True
+
+    @property
+    def _letter_actions(self) -> set[str]:
+        """Actions bound to a key that types a character (I, A, T, S, P, ?), which typing in
+        a search must not trigger."""
+        typed = {"question_mark"}
+        return {b.action.split("(")[0] for b in self.BINDINGS  # type: ignore[union-attr]
+                if any(len(k.strip()) == 1 or k.strip() in typed for k in b.key.split(","))}  # type: ignore[union-attr]
 
     def get_theme_variable_defaults(self) -> dict[str, str]:
         return css_variables(THEMES[DEFAULT_THEME])
@@ -471,6 +489,13 @@ class FdtuiApp(App):
         if getattr(event.input, "id", None) == "bottom-search":
             event.stop()
             self._filter_bottom(event.value)
+
+    def on_search_bar_navigate(self, msg: SearchBar.Navigate) -> None:
+        if msg.bar.id != "bottom-search":
+            return
+        msg.stop()
+        if msg.action != "toggle_mark":  # nothing to mark in the bottom pane
+            getattr(self.bottom_table, f"action_{msg.action}")()
 
     def on_search_bar_closed(self, msg: SearchBar.Closed) -> None:
         if msg.bar.id != "bottom-search":

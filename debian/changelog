@@ -1,3 +1,17 @@
+fdtui (0.4.0) unstable; urgency=medium
+
+  * Enter in the F5/F6 dialog now picks "Queue & start"; "Queue" only
+    adds the job. Queuing while the queue is stopped says to press P.
+  * FDT jobs show what they are doing in the Status column: starting the
+    FDT server, listing files, connecting, then for downloads how many
+    files have arrived (e.g. "340/1000 files").
+  * Download progress follows the files on disk instead of an estimate
+    from FDT's rate, which ran ahead on many small files.
+  * After listing a directory, the messages pane shows its file count and
+    size; the Status column is wider.
+
+ -- krg3 <kyle.grablander@gmail.com>  Wed, 09 Dec 2026 19:43:15 +0700
+
 fdtui (0.3.0) unstable; urgency=medium
 
   * sftp:// downloads use several connections per file (lftp pget),

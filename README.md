@@ -56,8 +56,8 @@ INSTALL
 DEBIAN PACKAGE
 
   sudo apt install debhelper dh-python pybuild-plugin-pyproject python3-all python3-setuptools
-  dpkg-buildpackage -us -uc -b        # writes ../fdtui_0.3.0_all.deb
-  sudo apt install ../fdtui_0.3.0_all.deb
+  dpkg-buildpackage -us -uc -b        # writes ../fdtui_0.4.0_all.deb
+  sudo apt install ../fdtui_0.4.0_all.deb
 
 The package depends on Debian's python3-textual (8 or newer, as in Debian
 forky/sid) and lftp, and includes fdt.jar 0.27.0 in /usr/share/fdtui/. fdtui
@@ -84,7 +84,7 @@ inline suggestion. Turn this off, or forget the list, in Settings (S).
 
 KEYS
 
-  F1  help (keys, URL examples)          F2  edit the file under the cursor
+  F1, ?  help (keys, URL examples)       F2  edit the file under the cursor
   F3  lower the highlighted transfer's priority (1-5)    F4  raise it
   F5  queue a copy to the other panel    F6  queue a move (delete the source after)
   F7  make directory    F8  delete    F9  connect    F10  quit
@@ -92,7 +92,7 @@ KEYS
 
   Tab, Shift+Tab   next / previous pane      Enter / Backspace   open dir / parent
   Insert           mark and move down (also Space)   + - *       mark all / none / invert
-  Home, End        first / last entry        /                   search (filter as you type)
+  Home, End        first / last entry        Ctrl+F, /           search (filter as you type)
   T                transfer queue            A                   activity log
   S                settings                  P                   start / stop the queue
   Shift+F6         rename                    Ctrl+R              rescan
@@ -101,8 +101,8 @@ KEYS
   In the queue:    1-5 set the priority, Delete or F8 removes a job, R retries, C clears done ones
 
 Tab moves through the three panes: local panel, remote panel, then the bottom
-pane (the transfer queue, or the activity log after A). Home, End and / work in
-all of them.
+pane (the transfer queue, or the activity log after A). Home, End and Ctrl+F
+work in all of them.
 
 The mouse works too: click a file (or any pane) to move the cursor and focus
 there, and click the function key bar at the bottom to run that key. Double-
@@ -116,11 +116,13 @@ directories and files are marked and their total size. Directory sizes are
 worked out in the background (on the server over ssh where possible) and shown
 in the Size column; "(counting…)" means some are still being added up.
 
-/ opens a search line at the bottom of the pane. Typing narrows the list to
-names containing what you type (ignoring case); a pattern with * or ? matches
-whole names, e.g. *.txt. Enter keeps the filter and returns to the list, Esc
-clears it. Changing directory clears it too. + (mark all) marks only what the
-filter shows.
+Ctrl+F (or /) opens a search line at the bottom of the pane. Typing narrows the
+list to names containing what you type (ignoring case); a pattern with * or ?
+matches whole names, e.g. *.txt. While the search line is open, the arrow keys
+and Page Up/Down move through the list, Insert marks the entry under the cursor,
+and the F-keys work as usual, so F5 copies what you marked. Enter or Ctrl+F keeps
+the filter and returns to the list, Esc clears it. Changing directory clears it
+too. + (mark all) marks only what the filter shows.
 
 F5 and F6 queue the marked files (or the one under the cursor) for transfer to
 the other panel's directory. In the dialog, Enter picks "Queue & start"; choose

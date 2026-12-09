@@ -641,3 +641,51 @@ async def test_copy_dialog_enter_queues_and_starts():
         await pilot.press("enter")
         await pilot.pause()
     assert app.result == ("start", False)
+
+
+async def test_ctrl_f_search_moves_and_marks_while_typing(tmp_path):
+    from fdtui.app import FdtuiApp
+    from fdtui.ui.search import SearchBar
+
+    for n in ["alpha.txt", "beta.log", "gamma.txt", "delta.txt"]:
+        (tmp_path / n).write_text("x")
+    app = FdtuiApp(Config(), None, str(tmp_path))
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.3)
+        app.left.focus_table()
+        await pilot.press("ctrl+f", "t", "x", "t")
+        await pilot.pause()
+        assert isinstance(app.focused, SearchBar)
+        assert [e.name for e in app.left._visible()] == ["alpha.txt", "delta.txt", "gamma.txt"]
+        assert app.left.current_name() == "alpha.txt"
+        await pilot.press("down", "insert")  # mark delta.txt; the cursor moves on
+        await pilot.pause()
+        assert app.left.marked == {"delta.txt"} and app.left.current_name() == "gamma.txt"
+        await pilot.press("up")
+        await pilot.pause()
+        assert app.left.current_name() == "delta.txt" and isinstance(app.focused, SearchBar)
+        await pilot.press("p")  # a letter bound by the app still types into the search
+        await pilot.pause()
+        assert app.left.filter == "txtp"
+        await pilot.press("backspace", "enter")
+        await pilot.pause()
+        assert app.left.filter == "txt" and app.focused is app.left.table
+
+
+async def test_question_mark_opens_help_but_types_in_search(tmp_path):
+    from fdtui.app import FdtuiApp
+
+    (tmp_path / "a.txt").write_text("x")
+    app = FdtuiApp(Config(), None, str(tmp_path))
+    async with app.run_test(size=(120, 40)) as pilot:
+        await pilot.pause(0.3)
+        app.left.focus_table()
+        await pilot.press("question_mark")
+        await pilot.pause()
+        assert type(app.screen).__name__ == "HelpScreen"
+        await pilot.press("escape")
+        await pilot.pause()
+        app.left.focus_table()
+        await pilot.press("ctrl+f", "a", "question_mark")
+        await pilot.pause()
+        assert app.left.filter == "a?" and type(app.screen).__name__ == "Screen"

@@ -117,6 +117,7 @@ class TransferQueue:
         self._ids = itertools.count(1)
         self._task: asyncio.Task | None = None
         self._job_task: asyncio.Task | None = None
+        self._stopping = False  # set by stop(): the loop finishes instead of starting another job
         self._preempt_for: Job | None = None  # set while pausing the current job for an urgent one
         self.sftp_threads = THREADS_DEFAULT  # pget threads for sftp:// downloads (F11/F12)
 
@@ -158,18 +159,27 @@ class TransferQueue:
 
     async def stop(self) -> None:
         """Stop the queue, aborting the running transfer. Finished directories are kept.
-        A move that is already deleting its source finishes that first."""
-        task, self._task = self._task, None
+        A move that is already deleting its source finishes that first.
+
+        The queue counts as running until its loop has really ended (an FDT job can take
+        a few seconds to shut down), so it can't be started again alongside it."""
+        task = self._task
         if task and not task.done():
-            jt = self._job_task
-            if self.current is not None and self.current.removing and jt is not None and not jt.done():
-                self.log("info", f"#{self.current.id} finishing removal of the source before stopping")
-                await asyncio.wait({jt})
-            task.cancel()
+            self._stopping = True
             try:
-                await task
-            except asyncio.CancelledError:
-                pass
+                jt = self._job_task
+                if self.current is not None and self.current.removing and jt is not None and not jt.done():
+                    self.log("info", f"#{self.current.id} finishing removal of the source before stopping")
+                    await asyncio.wait({jt})
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            finally:
+                self._stopping = False
+        if self._task is task:
+            self._task = None
         self.notify()
 
     def set_priority(self, job: Job, priority: int) -> str:
@@ -224,24 +234,28 @@ class TransferQueue:
         self.notify()
 
     async def _loop(self) -> None:
+        # Textual runs new tasks eagerly: this starts inside start()'s create_task(),
+        # before self._task is assigned, so nothing here may depend on self._task.
+        jt: asyncio.Task | None = None
         try:
-            while self._task is asyncio.current_task():
+            while not self._stopping:
                 job = self.next_job()
                 if job is None:
                     self.log("info", "Transfer queue finished")
                     break
-                self._job_task = asyncio.create_task(self._run(job))
+                jt = self._job_task = asyncio.create_task(self._run(job))
                 try:
-                    await self._job_task
+                    await jt
                 except asyncio.CancelledError:
-                    if self._preempt_for is not None and self._task is not None:
+                    if self._preempt_for is not None and not self._stopping:
                         self._preempt_for = None  # only the job was cancelled: go on with the urgent one
                         continue
                     raise
         finally:
-            if self._job_task and not self._job_task.done():
-                self._job_task.cancel()
-            self._job_task = None
+            if jt is not None and not jt.done():
+                jt.cancel()
+            if self._job_task is jt:
+                self._job_task = None
             self._preempt_for = None
             self.current = None
             if self._task is asyncio.current_task():

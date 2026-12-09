@@ -46,7 +46,7 @@ class PanelTable(DataTable):
         Binding("minus", "unmark_all", "Unmark all", show=False),
         Binding("home", "cursor_first", "First", show=False),
         Binding("end", "cursor_last", "Last", show=False),
-        Binding("slash", "search", "Search", show=False),
+        Binding("ctrl+f,slash", "search", "Search", show=False),
         Binding("escape", "clear_search", "Clear search", show=False),
     ]
 
@@ -382,6 +382,14 @@ class FilePanel(Vertical):
         event.stop()
         self.filter = event.value
         self._render_rows()  # cursor to the first match
+
+    def on_search_bar_navigate(self, msg: SearchBar.Navigate) -> None:
+        """Arrow keys, Page Up/Down and Insert typed in the search bar act on the list."""
+        msg.stop()
+        if msg.action == "toggle_mark":
+            self.post_message(self.ToggleMark())
+        else:
+            getattr(self.table, f"action_{msg.action}")()
 
     def on_search_bar_closed(self, msg: SearchBar.Closed) -> None:
         msg.stop()

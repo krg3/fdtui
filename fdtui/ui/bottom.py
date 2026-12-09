@@ -67,7 +67,7 @@ class SearchRequested(Message):
 LIST_BINDINGS = [
     Binding("home", "cursor_first", "First", show=False),
     Binding("end", "cursor_last", "Last", show=False),
-    Binding("slash", "search", "Search", show=False),
+    Binding("ctrl+f,slash", "search", "Search", show=False),
     Binding("escape", "clear_filter", "Clear filter", show=False),
 ]
 

@@ -458,7 +458,7 @@ class BookmarksDialog(Dialog):
 
 HELP_TEXT = """\
 [b]Function keys[/b]
-  F1  this help
+  F1, ?  this help
   F2  edit the file in nano (else vim, else vi; change it in Settings). A remote
       file is fetched to /tmp and sent back when the editor closes, if it changed.
   F3  lower the highlighted transfer's priority (1-5)      F4  raise it
@@ -475,8 +475,9 @@ HELP_TEXT = """\
   Insert          mark / unmark and move down (Space too); the bottom border
                   shows the number of dirs and files marked and their total size
   + - *           mark all files / unmark all / invert marks
-  /               search: typing narrows the list (*.txt style wildcards work);
-                  Enter keeps the filter, Esc clears it
+  Ctrl+F, /       search: typing narrows the list (*.txt style wildcards work);
+                  while typing, arrows and PgUp/PgDn move, Insert marks, F5 copies;
+                  Enter or Ctrl+F keeps the filter, Esc clears it
   Shift+F6        rename          Ctrl+R   rescan       Ctrl+H   show dot files
   Ctrl+\\ Ctrl+B   bookmarks       Ctrl+D   disconnect
   I               information: full path, number of files, total size (du -sh)
@@ -488,7 +489,7 @@ HELP_TEXT = """\
 
 [b]Bottom pane[/b]
   T  transfer queue        A  activity log (finished transfers)     S  settings
-  P  start / stop the queue          Home, End, / (search) work here too
+  P  start / stop the queue          Home, End, Ctrl+F (search) work here too
   In the queue:  1-5  priority: higher runs sooner (new jobs get 3). 5 pauses
                       the running transfer and starts this one at once.
                  Delete, F8  remove job    R  retry    C  clear finished jobs
